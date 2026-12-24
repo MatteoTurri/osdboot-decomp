@@ -1,7 +1,7 @@
 /*
- * Free space: a removed partition becomes a free one, "__empty", merged with the free
- * partitions around it as long as the result is still a partition of a valid size and
- * place, and free space at the end of the disk is taken off the list.
+ * Free space: a removed partition becomes a free one, "__empty", merged with the free partitions around it as
+ * long as the result is still a partition of a valid size and place, and free space at the end of the disk is
+ * taken off the list.
  */
 
 #include <sysclib.h>
@@ -48,7 +48,7 @@ void apaMakeEmpty(apa_cache_t *clink)
 	clink->flags |= CACHE_FLAG_DIRTY;
 }
 
-/* Merges the free partition of clink into the free ones before it; returns the result. */
+/* Merges the partition of clink, being removed, into the free ones before it; returns the result. */
 static apa_cache_t *apaDeleteFixPrev(apa_cache_t *clink, int *err)
 {
 	apa_cache_t *clink2;
@@ -88,7 +88,7 @@ static apa_cache_t *apaDeleteFixPrev(apa_cache_t *clink, int *err)
 	return clink;
 }
 
-/* Merges the free partitions after the one of clink into it; returns it. */
+/* Merges the free partitions after the one of clink, if any, into it, which becomes free; returns it. */
 static apa_cache_t *apaDeleteFixNext(apa_cache_t *clink, int *err)
 {
 	apa_cache_t *clink2;
@@ -144,7 +144,7 @@ int apaDelete(apa_cache_t *clink)
 		return -EACCES;
 	}
 	if (clink->header->next == 0) {
-		/* the last one: it and the free partitions before it go off the end of the list */
+		/* The last one: it and the free partitions before it go off the end of the list. */
 		if ((clink_mbr = apaCacheGetHeader(device, APA_SECTOR_MBR, APA_IO_READ, &err)) == NULL) {
 			apaCacheFree(clink);
 			return err;
@@ -152,7 +152,7 @@ int apaDelete(apa_cache_t *clink)
 		do {
 			apaCacheFree(clink);
 			if ((clink = apaCacheGetHeader(device, clink->header->prev, APA_IO_READ, &err)) == NULL) {
-				return err;     /* NOTE: bug: clink_mbr is not freed */
+				return err;     /* NOTE: bug: the buffer of clink_mbr is lost */
 			}
 			apaSetNext(clink, 0);
 			apaSetPrev(clink_mbr, clink->header->start);
@@ -171,7 +171,7 @@ int apaDelete(apa_cache_t *clink)
 			}
 		}
 		if (start == clink->header->start && length == clink->header->nsector) {
-			/* nothing to merge with */
+			/* Nothing to merge with. */
 			apaMakeEmpty(clink);
 			apaCacheFlushAllDirty(device);
 		}

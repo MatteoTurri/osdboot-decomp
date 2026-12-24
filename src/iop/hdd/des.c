@@ -1,46 +1,29 @@
 /*
- * DES, for the passwords of the partitions: the 8 bytes of a password are the key with which
- * the first 8 bytes of the id of the partition are encrypted. The blocks are 64-bit numbers,
- * their first bit the highest; the halves of the rounds are kept in the high 32 bits.
+ * DES, for the passwords of the partitions: the 8 bytes of a password are the key with which the first 8 bytes
+ * of the id of the partition are encrypted. The blocks are 64-bit numbers, their first bit the highest; the
+ * halves of the rounds are kept in the high 32 bits.
  */
 
 #include "hdd.h"
 
-#define BIT(n)      (0x8000000000000000ULL >> ((n) - 1))   /* bit n, from 1, of a block */
+#define BIT(n)      (0x8000000000000000ULL >> ((n) - 1))   /* bit n of a block, from 1 */
 #define HALF_MASK   0x0fffffff                              /* the 28 bits of a half of the key */
 
-/* permuted choice 1, of the key */
 /* clang-format off */
+/* Permuted choice 1, of the key. */
 static u_char pc1[56] = {
 	57, 49, 41, 33, 25, 17,  9,  1, 58, 50, 42, 34, 26, 18,
 	10,  2, 59, 51, 43, 35, 27, 19, 11,  3, 60, 52, 44, 36,
 	63, 55, 47, 39, 31, 23, 15,  7, 62, 54, 46, 38, 30, 22,
 	14,  6, 61, 53, 45, 37, 29, 21, 13,  5, 28, 20, 12,  4,
 };
-/* clang-format on */
 
-/* the rotations of the halves of the key in each round */
+/* The rotations of the halves of the key in each round. */
 static u_char shifts[16] = {
-	1,
-	1,
-	2,
-	2,
-	2,
-	2,
-	2,
-	2,
-	1,
-	2,
-	2,
-	2,
-	2,
-	2,
-	2,
-	1,
+	1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1,
 };
 
-/* permuted choice 2, of the subkeys */
-/* clang-format off */
+/* Permuted choice 2, of the subkeys. */
 static u_char pc2[48] = {
 	14, 17, 11, 24,  1,  5,  3, 28, 15,  6, 21, 10,
 	23, 19, 12,  4, 26,  8, 16,  7, 27, 20, 13,  2,
@@ -48,7 +31,7 @@ static u_char pc2[48] = {
 	44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
 };
 
-/* the initial permutation */
+/* The initial permutation. */
 static u_char ip[64] = {
 	58, 50, 42, 34, 26, 18, 10,  2, 60, 52, 44, 36, 28, 20, 12,  4,
 	62, 54, 46, 38, 30, 22, 14,  6, 64, 56, 48, 40, 32, 24, 16,  8,
@@ -56,7 +39,7 @@ static u_char ip[64] = {
 	61, 53, 45, 37, 29, 21, 13,  5, 63, 55, 47, 39, 31, 23, 15,  7,
 };
 
-/* the expansion of a half */
+/* The expansion of a half. */
 static u_char e[48] = {
 	32,  1,  2,  3,  4,  5,  4,  5,  6,  7,  8,  9,
 	 8,  9, 10, 11, 12, 13, 12, 13, 14, 15, 16, 17,
@@ -64,13 +47,13 @@ static u_char e[48] = {
 	24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32,  1,
 };
 
-/* the permutation of the output of the S-boxes */
+/* The permutation of the output of the S-boxes. */
 static u_char p[32] = {
 	16,  7, 20, 21, 29, 12, 28, 17,  1, 15, 23, 26,  5, 18, 31, 10,
 	 2,  8, 24, 14, 32, 27,  3,  9, 19, 13, 30,  6, 22, 11,  4, 25,
 };
 
-/* the final permutation */
+/* The final permutation. */
 static u_char fp[64] = {
 	40,  8, 48, 16, 56, 24, 64, 32, 39,  7, 47, 15, 55, 23, 63, 31,
 	38,  6, 46, 14, 54, 22, 62, 30, 37,  5, 45, 13, 53, 21, 61, 29,
@@ -78,7 +61,7 @@ static u_char fp[64] = {
 	34,  2, 42, 10, 50, 18, 58, 26, 33,  1, 41,  9, 49, 17, 57, 25,
 };
 
-/* the S-boxes, each of 4 rows of 16 */
+/* The S-boxes, each of 4 rows of 16. */
 static u_char sbox[8][64] = {
 	{
 		14,  4, 13,  1,  2, 15, 11,  8,  3, 10,  6, 12,  5,  9,  0,  7,
@@ -132,19 +115,19 @@ static u_char sbox[8][64] = {
 /* clang-format on */
 
 /* Rotates a half of the key, of 28 bits, left by n, 1 or 2. */
-static inline u_long64 rotate(u_long64 x, int n)
+static inline u64 rotate(u64 x, int n)
 {
 	return (n == 1 ? (x >> 27) & 1 | x << 1 : (x >> 26) & 3 | x << 2) & HALF_MASK;
 }
 
 /* Encrypts the block data with key into out. */
-void apaDesEncrypt(u_long64 data, void *out, u_long64 key)
+void apaDesEncrypt(u64 data, void *out, u64 key)
 {
-	u_long64 c[18], d[18], k[18], l[18], r[18];
-	u_long64 bit, x, y;
+	u64 c[18], d[18], k[18], l[18], r[18];
+	u64 bit, x, y;
 	int i, j, b, n;
 
-	/* the subkeys */
+	/* The subkeys. */
 	x = 0;
 	bit = BIT(1);
 	for (j = 0; j < 56; j++, bit >>= 1) {
@@ -170,7 +153,7 @@ void apaDesEncrypt(u_long64 data, void *out, u_long64 key)
 		k[i] = x;
 	}
 
-	/* the rounds */
+	/* The rounds. */
 	y = 0;
 	bit = BIT(1);
 	for (j = 0; j < 64; j++, bit >>= 1) {
@@ -189,15 +172,17 @@ void apaDesEncrypt(u_long64 data, void *out, u_long64 key)
 				x |= bit;
 			}
 		}
-		/* the 48 bits of the expanded half and the subkey, down to the low end: the input of
-           the last S-box comes first */
+		/*
+		 * The 48 bits of the expanded half and the subkey, down to the low end: the input of the last
+		 * S-box comes first.
+		 */
 		x ^= k[n];
 		x >>= 16;
 		y = 0;
 		for (j = 0; j < 8; j++) {
 			b = x & 0x3f;
-			/* the outer bits choose the row, the inner ones the column */
-			y |= (u_long64)sbox[7 - j][(b & 0x20) | ((b >> 1) & 0x0f) | ((b << 4) & 0x10)] << (32 + j * 4);
+			/* The outer bits choose the row, the inner ones the column. */
+			y |= (u64)sbox[7 - j][(b & 0x20) | ((b >> 1) & 0x0f) | ((b << 4) & 0x10)] << (32 + j * 4);
 			x >>= 6;
 		}
 		x = 0;
@@ -217,5 +202,5 @@ void apaDesEncrypt(u_long64 data, void *out, u_long64 key)
 			x |= bit;
 		}
 	}
-	*(u_long64 *)out = x;
+	*(u64 *)out = x;
 }

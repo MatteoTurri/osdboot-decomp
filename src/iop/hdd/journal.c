@@ -1,7 +1,7 @@
 /*
- * The journal: before the changed headers of a drive are written in their places, they are
- * written to sectors of their own with the list of their places, so that an update cut short
- * is completed when the driver starts again.
+ * The journal: before the changed headers of a drive are written in their places, they are written to sectors
+ * of their own with the list of their places, so that an update cut short is completed when the driver starts
+ * again.
  */
 
 #include <stdio.h>
@@ -10,9 +10,10 @@
 
 #define APA_JOURNAL_MAGIC       0x4150414c  /* "LAPA" on the disk */
 
+/* The list of the journal, one sector. */
 typedef struct {
 	u_int magic;                    /* APA_JOURNAL_MAGIC */
-	int num;
+	int num;                        /* the headers in the journal */
 	u_int sectors[APA_SECTOR_SIZE / 4 - 2];     /* the places of the headers */
 } apa_journal_t;
 
@@ -71,5 +72,5 @@ int apaJournalRestore(int device)
 		}
 		apaCacheFree(clink);
 	}
-	return apaJournalReset(device);    /* NOTE: bug: clears the journal even after a failed restore */
+	return apaJournalReset(device);    /* NOTE: bug: clears the journal even if a read or a write failed */
 }

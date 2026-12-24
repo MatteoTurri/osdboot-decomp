@@ -9,7 +9,7 @@
 #include <sysclib.h>
 #include "hdd.h"
 
-/* the last date read from the clock; until then, a fixed one */
+/* The last date read from the clock; until then, a fixed one. */
 static apa_time_t apa_time = { 0, 7, 6, 5, 4, 3, 2000 };
 
 int apaGetTime(apa_time_t *tm)
@@ -104,8 +104,10 @@ int apaWriteHeader(int device, apa_header_t *header, u_int lba)
 	return apaAtaIO(device, header, lba, APA_HEADER_NSECTOR, ATA_DIR_WRITE);
 }
 
-/* Reads the version of the partition table into format; 1 if the table is valid and the two
-   error sectors hold nothing besides the sector each records. */
+/*
+ * Reads the version of the partition table into format; 1 if the table is valid and the two error sectors
+ * hold nothing besides the sector each records.
+ */
 int apaGetFormat(int device, int *format)
 {
 	apa_cache_t *clink;
@@ -140,7 +142,7 @@ void apaSetSectorValue(int device, void *buf, u_int lba, u_int sector)
 	sceAtaFlushCache(device);
 }
 
-/* Divide the sector count by 64, discarding the remainder, then round up to a power of two. */
+/* The largest size of a partition: a 64th of the drive, rounded up to a power of two. */
 u_int apaGetPartitionMax(u_int totalLBA)
 {
 	int i;

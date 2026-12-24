@@ -1,4 +1,7 @@
-/* Each descriptor uses its first segment for the descriptor itself. */
+/*
+ * The inodes, and the zones of the files. The segments of a file are numbered through all its descriptors.
+ * The first segment of each descriptor is the zone of the descriptor itself, and holds no data.
+ */
 #include <stdio.h>
 #include <sysclib.h>
 #include "pfs.h"
@@ -13,6 +16,7 @@ u_int pfsInodeCheckSum(const u_int *words)
 	return sum;
 }
 
+/* The inode in the zone number of partition sub. */
 pfs_cache_t *pfsInodeGetData(pfs_mount_t *mount, u_int sub, u_int number, int *error)
 {
 	return pfsCacheGetData(mount, sub, number << mount->block_shift, PFS_CACHE_FLAG_SEGD, error);
@@ -25,6 +29,7 @@ void pfsInodeSetTime(pfs_cache_t *entry)
 	pfsCacheMarkDirty(entry);
 }
 
+/* Releases a descriptor and returns the next one of the file. */
 static pfs_cache_t *SdGetNext(pfs_cache_t *entry, int *error)
 {
 	pfsCacheFree(entry);
@@ -37,6 +42,7 @@ static pfs_cache_t *SdGetNext(pfs_cache_t *entry, int *error)
 	    entry->u.descriptor->next.number << entry->pfsMount->block_shift, PFS_CACHE_FLAG_SEGI, error);
 }
 
+/* The index in its descriptor of a segment of the file; 0 is the descriptor itself. */
 u_int pfsFixIndex(u_int segment)
 {
 	if (segment < PFS_INODE_MAX_BLOCKS)
@@ -44,6 +50,7 @@ u_int pfsFixIndex(u_int segment)
 	return (segment - PFS_INODE_MAX_BLOCKS) % INDIRECT_COUNT;
 }
 
+/* Moves pos, at the end of a segment, to the start of the next one with data. */
 int pfsBlockSeekNextSegment(pfs_cache_t *entry, pfs_blockpos_t *pos)
 {
 	int error = 0;
@@ -67,6 +74,7 @@ int pfsBlockSeekNextSegment(pfs_cache_t *entry, pfs_blockpos_t *pos)
 	return error;
 }
 
+/* Adds distance to the offset of pos, and returns the whole zones that are left to move. */
 u_int pfsBlockSyncPos(pfs_blockpos_t *pos, u64 distance)
 {
 	pfs_mount_t *mount = pos->entry->pfsMount;
@@ -80,6 +88,7 @@ u_int pfsBlockSyncPos(pfs_blockpos_t *pos, u64 distance)
 	return zones;
 }
 
+/* Moves pos on by distance bytes, in a file of that many segments. */
 int pfsInodeSync(pfs_blockpos_t *pos, u64 distance, u_int segments)
 {
 	int error = 0;
@@ -108,12 +117,17 @@ int pfsInodeSync(pfs_blockpos_t *pos, u64 distance, u_int segments)
 			pos->entry = SdGetNext(pos->entry, &error);
 			if (!pos->entry)
 				break;
-			remaining++;
+			remaining++; /* the zone of the descriptor is passed too */
 		}
 	}
 	return error;
 }
 
+/*
+ * Sets pos at distance bytes from the start of a file, with a new reference to its descriptor. In an empty
+ * file it is at the end of the zone of the inode, so that the first write goes on to the next segment, made if
+ * there is none.
+ */
 int pfsBlockInitPos(pfs_cache_t *entry, pfs_blockpos_t *pos, u64 distance)
 {
 	pos->entry = pfsCacheUsedAdd(entry);
@@ -128,6 +142,7 @@ int pfsBlockInitPos(pfs_cache_t *entry, pfs_blockpos_t *pos, u64 distance)
 	return pfsInodeSync(pos, distance, entry->u.inode->segments);
 }
 
+/* The block of a directory at pos. */
 pfs_cache_t *pfsGetDentriesChunk(pfs_blockpos_t *pos, int *error)
 {
 	pfs_mount_t *mount = pos->entry->pfsMount;
@@ -179,7 +194,7 @@ void pfsInodeFill(pfs_cache_t *entry, pfs_blockinfo_t *run, int mode, int uid, i
 }
 
 #define FREE_PERCENT(free, total) ((u_int)((u64)(free) * 100 / (total)))
-#define FREE_MARGIN 10
+#define FREE_MARGIN 10 /* in percent */
 
 static u_int pfsGetMaxIndex(pfs_mount_t *mount)
 {
@@ -197,6 +212,10 @@ static u_int pfsGetMaxIndex(pfs_mount_t *mount)
 	return selected;
 }
 
+/*
+ * Makes an inode, that of a file near its directory. The directories go to each partition in turn, but one
+ * with much less free space than the average leaves the place to the one with the most.
+ */
 pfs_cache_t *pfsInodeCreate(pfs_cache_t *dir, u_short mode, u_short uid, u_short gid, int *error)
 {
 	pfs_blockinfo_t run;
@@ -224,7 +243,7 @@ pfs_cache_t *pfsInodeCreate(pfs_cache_t *dir, u_short mode, u_short uid, u_short
 		return NULL;
 	entry = pfsCacheGetData(mount, run.sub, run.number << mount->block_shift,
 	    PFS_CACHE_FLAG_SEGD | PFS_CACHE_FLAG_NOLOAD,
-	    error);    /* NOTE: bug: a cache allocation failure leaves the inode zone allocated */
+	    error);    /* NOTE: bug: without a free buffer the zone stays allocated */
 	if (entry) {
 		pfsInodeFill(entry, &run, mode, uid, gid);
 		if ((mode & FIO_S_IFMT) == FIO_S_IFDIR) {
@@ -233,6 +252,7 @@ pfs_cache_t *pfsInodeCreate(pfs_cache_t *dir, u_short mode, u_short uid, u_short
 			*error = pfsBitmapSearchFreeZone(mount, &run, 0);
 			if (*error < 0) {
 				pfsCacheFree(entry);
+				/* NOTE: bug: the inode stays dirty, and may be written over new data of the zone. */
 				pfsBitmapFreeBlockSegment(mount, &allocated);
 				return NULL;
 			}
@@ -242,6 +262,7 @@ pfs_cache_t *pfsInodeCreate(pfs_cache_t *dir, u_short mode, u_short uid, u_short
 	return entry;
 }
 
+/* Extends the segment of pos by up to count zones, as far as those after it are free; returns how many. */
 u_int pfsBlockExpandSegment(pfs_cache_t *entry, pfs_blockpos_t *pos, u_int count)
 {
 	pfs_blockinfo_t *run;
@@ -260,6 +281,10 @@ u_int pfsBlockExpandSegment(pfs_cache_t *entry, pfs_blockpos_t *pos, u_int count
 	return added;
 }
 
+/*
+ * Adds a segment of up to count zones after the last one, where pos is, and moves pos to it. A new descriptor
+ * is made if there is no room in the last one. Returns the zones added.
+ */
 int pfsBlockAllocNewSegment(pfs_cache_t *entry, pfs_blockpos_t *pos, u_int count)
 {
 	pfs_blockinfo_t run, *last;
@@ -305,7 +330,7 @@ int pfsBlockAllocNewSegment(pfs_cache_t *entry, pfs_blockpos_t *pos, u_int count
 	run.count = count;
 	error = pfsBitmapSearchFreeZone(mount, &run, entry->u.inode->allocated_zones);
 	if (error < 0)
-		return error;
+		return error; /* NOTE: bug: pos may be on a new descriptor, which the next write overwrites */
 	entry->u.inode->allocated_zones += run.count;
 	entry->u.inode->segments++;
 	pfsCacheMarkDirty(entry);
@@ -328,6 +353,7 @@ static pfs_cache_t *pfsBlockGetLastSegmentDescriptorInode(pfs_cache_t *entry, in
 	    direct ? PFS_CACHE_FLAG_SEGD : PFS_CACHE_FLAG_SEGI, error);
 }
 
+/* Allocates zones for size more bytes at the end of a file. */
 int pfsAllocZones(pfs_cache_t *entry, u_int size, int preallocate)
 {
 	pfs_blockpos_t pos;
@@ -364,6 +390,7 @@ static inline void free_zone_run(pfs_mount_t *mount, pfs_blockinfo_t *run)
 	    (run->number + run->count) << mount->block_shift);
 }
 
+/* Frees the zones after the end of a file. */
 void pfsFreeZones(pfs_cache_t *entry)
 {
 	pfs_blockinfo_t tail;
@@ -391,7 +418,8 @@ void pfsFreeZones(pfs_cache_t *entry)
 		}
 		run = &current->u.descriptor->data[pfsFixIndex(i)];
 		if (remaining < run->count) {
-			run->count -= remaining; /* NOTE: bug: the retained and released zone counts are exchanged */
+			/* NOTE: bug: keeps as many zones as it should free: data can be lost. */
+			run->count -= remaining;
 			tail.sub = run->sub;
 			tail.number = run->number + run->count;
 			tail.count = remaining;

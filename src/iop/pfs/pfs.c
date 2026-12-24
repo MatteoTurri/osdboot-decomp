@@ -1,4 +1,4 @@
-/* PFS file and directory operations for ioman. */
+/* The device "pfs" of ioman: the operations on files and directories. */
 #include <kernel.h>
 #include <stdio.h>
 #include <sysclib.h>
@@ -10,35 +10,40 @@ ModuleInfo Module = { "pfs", PFS_VERSION };
 BlockGeometry geometry = { BLOCK_SIZE, 1, BLOCK_SIZE * 8 };
 pfs_config_t pfsConfig = { 1, 2 };
 
-#define CREATE_ONLY 0x10000
-#define TRANSFER_ERROR 0x10000
+#define CREATE_ONLY 0x10000    /* in the mode of openFile(): fail if the name exists */
+#define TRANSFER_ERROR 0x10000    /* set in some errors of a transfer: negative ones have the bit already */
 
+/* The last sector of a file moved in part. */
 typedef struct {
-	u_short dirty, sub;
+	u_short dirty;          /* still to be written */
+	u_short sub;            /* its place: the partition and the sector */
 	u_int sector;
 	u_char data[SECTOR_SIZE];
 } pfs_unaligned_io_t;
 
+/* An open file or directory. */
 typedef struct {
-	iop_file_t *handle;
+	iop_file_t *handle;     /* NULL when free */
 	pfs_cache_t *inode;
-	u_int attr_offset;
+	u_int attr_offset;      /* of the next PIOCATTRREAD */
 	union {
 		u64 file;
 		u_int directory;
 	} offset;
-	pfs_blockpos_t pos;
+	pfs_blockpos_t pos;     /* the same place, in the segments */
 	pfs_unaligned_io_t buffer;
 } pfs_file_slot_t;
 
 static pfs_file_slot_t *pfsFileSlots;
 static int pfsFioSema;
 
+/* After an error of the cache most operations return it, until umount(). */
 static int pfsFioCheckForLastError(pfs_mount_t *mount, int result)
 {
 	return mount->error ? mount->error : result;
 }
 
+/* Takes the semaphore, and gives it back if the file is not open. */
 static int pfsFioCheckFileSlot(pfs_file_slot_t *file)
 {
 	WaitSema(pfsFioSema);
@@ -49,6 +54,7 @@ static int pfsFioCheckFileSlot(pfs_file_slot_t *file)
 	return 0;
 }
 
+/* Takes the semaphore, and gives it back if nothing is mounted on unit. */
 static pfs_mount_t *pfsFioGetMountedUnit(u_int unit)
 {
 	pfs_mount_t *mount;
@@ -60,6 +66,10 @@ static pfs_mount_t *pfsFioGetMountedUnit(u_int unit)
 	return mount;
 }
 
+/*
+ * Of the mode only the bits of execution of a file count. Reading is always allowed, and so is writing
+ * unless the mount is read only.
+ */
 int pfsCheckAccess(pfs_cache_t *entry, int requested)
 {
 	u_short mode = entry->u.inode->mode;
@@ -115,8 +125,10 @@ static inline int openAccess(int flags)
 	return (flags & O_DIROPEN) ? rights | ACCESS_READ : rights;
 }
 
-/* file is the slot to open the file in; for symlink(), the target of the link instead,
-   and NULL for mkdir() */
+/*
+ * Opens a file or a directory, or makes a file, a directory or a link. file is the slot to open it in; for
+ * symlink(), the target of the link instead, and NULL for mkdir().
+ */
 static int openFile(pfs_mount_t *mount, pfs_file_slot_t *file, const char *path, int flags, int mode)
 {
 	char name[NAME_MAX + 1];
@@ -141,7 +153,7 @@ static int openFile(pfs_mount_t *mount, pfs_file_slot_t *file, const char *path,
 				goto done;
 			}
 			dir = pfsInodeGetParent(mount, dir, LINK_PATH(inode), name, &error);
-			pfsCacheFree(inode); /* NOTE: bug: freed twice if !dir */
+			pfsCacheFree(inode); /* NOTE: bug: if !dir the end releases it again, even if others use it */
 			if (!dir)
 				goto done;
 			inode = pfsInodeGetFileInDir(dir, name, &error);
@@ -176,7 +188,8 @@ static int openFile(pfs_mount_t *mount, pfs_file_slot_t *file, const char *path,
 		if (!inode)
 			goto done;
 		if ((mode & FIO_S_IFMT) == FIO_S_IFLNK) {
-			strcpy(LINK_PATH(inode), (const char *)file); /* NOTE: bug: long links overwrite metadata */
+			/* NOTE: bug: a target over 903 characters overwrites the metadata. */
+			strcpy(LINK_PATH(inode), (const char *)file);
 			file = NULL;
 		}
 		if ((mode & FIO_S_IFMT) == FIO_S_IFDIR)
@@ -185,6 +198,7 @@ static int openFile(pfs_mount_t *mount, pfs_file_slot_t *file, const char *path,
 			error = clearAttributes(inode);
 		if (error)
 			goto done;
+		/* NOTE: bug: if there is no room for the entry the zones of the inode stay allocated. */
 		data = pfsDirAddEntry(dir, name, &inode->u.inode->self, mode, &error);
 		if (data) {
 			pfsInodeSetTimeParent(dir, data);
@@ -224,7 +238,7 @@ static void pfsFioCloseFileSlot(pfs_file_slot_t *file)
 	if (file->handle->mode & O_WRONLY) {
 		if (file->buffer.dirty)
 			mount->device->transfer(mount->fd, file->buffer.data, file->buffer.sub, file->buffer.sector, 1,
-			    ATA_DIR_WRITE); /* NOTE: bug: close discards the buffer even if the write fails */
+			    ATA_DIR_WRITE); /* NOTE: bug: an error is not reported, and the data is lost */
 		pfsInodeSetTime(file->inode);
 		file->inode->u.inode->attr |= PFS_FIO_ATTR_CLOSED;
 		if (mount->flags & SCE_MT_ROBUST)
@@ -240,6 +254,10 @@ static inline u_int fileSector(pfs_mount_t *mount, pfs_blockpos_t *pos, pfs_bloc
 	return ((run->number + pos->zone) << mount->sector_shift) + pos->offset / SECTOR_SIZE;
 }
 
+/*
+ * Moves a part of the sector at the position through the buffer of the file, or a whole one if ptr is not
+ * aligned. Returns the bytes moved.
+ */
 static int fileTransferRemainder(pfs_file_slot_t *file, u_char *ptr, u_int size, int mode)
 {
 	pfs_mount_t *mount = file->inode->pfsMount;
@@ -259,7 +277,7 @@ static int fileTransferRemainder(pfs_file_slot_t *file, u_char *ptr, u_int size,
 				return error;
 			file->buffer.dirty = 0;
 		}
-		buffer->sub = run->sub; /* NOTE: bug: a failed read leaves the old bytes tagged with the new sector */
+		buffer->sub = run->sub; /* NOTE: bug: a second try after a failed read takes the old bytes */
 		buffer->sector = sector;
 		if (offset || file->offset.file != file->inode->u.inode->size) {
 			error = mount->device->transfer(mount->fd, buffer->data, buffer->sub, buffer->sector, 1,
@@ -298,8 +316,18 @@ static int fileTransferRemainder(pfs_file_slot_t *file, u_char *ptr, u_int size,
 	return size;
 }
 
+/*
+ * The bytes from pos to the end of its segment.
+ * NOTE: bug: in 32 bits: when exactly 4 GB are left the result is 0, and the transfer skips them.
+ */
 #define SEGMENT_LEFT(run, pos, mount) (((run)->count - (pos)->zone) * (mount)->zone_size - (pos)->offset)
 
+#define PTR_ALIGN_MASK 3 /* the drive moves data only to and from whole words */
+
+/*
+ * Reads or writes at the position of a file. Whole sectors go straight between ptr and the drive. A write
+ * past the last segment extends it if it can, or else adds segments.
+ */
 static int fileTransfer(pfs_file_slot_t *file, u_char *ptr, u_int size, int mode)
 {
 	int result = 0;
@@ -319,9 +347,9 @@ static int fileTransfer(pfs_file_slot_t *file, u_char *ptr, u_int size, int mode
 		left = SEGMENT_LEFT(run, pos, mount);
 		if (!left) {
 			if (pos->segment == file->inode->u.inode->segments - 1) {
+				/* NOTE: bug: the length of the message passes for that of the data. */
 				if (mode == ATA_DIR_READ)
-					return printf(
-					    "pfs: panic: this is a bug\n"); /* NOTE: bug: returns a print count */
+					return printf("pfs: panic: this is a bug\n");
 				result = pfsBlockAllocNewSegment(file->inode, pos, ZONES_FOR(size, mount->zone_size));
 				if (result < 0)
 					break;
@@ -335,7 +363,7 @@ static int fileTransfer(pfs_file_slot_t *file, u_char *ptr, u_int size, int mode
 		}
 		if (!left)
 			return printf("pfs: panic: there is no zone.\n");
-		if (pos->offset % SECTOR_SIZE || size < SECTOR_SIZE || ((u_int)ptr & 3)) {
+		if (pos->offset % SECTOR_SIZE || size < SECTOR_SIZE || ((u_int)ptr & PTR_ALIGN_MASK)) {
 			result = fileTransferRemainder(file, ptr, size, mode);
 			if (result < 0)
 				break;
@@ -345,8 +373,8 @@ static int fileTransfer(pfs_file_slot_t *file, u_char *ptr, u_int size, int mode
 
 			count = (size / SECTOR_SIZE) < available ? (size / SECTOR_SIZE) : available;
 			sector = fileSector(mount, pos, run);
-			result = mount->device->transfer(mount->fd, ptr, run->sub, sector, count,
-			    mode); /* NOTE: bug: bypasses dirty file data */
+			/* NOTE: bug: the buffer may hold a newer copy of a sector, or write an old one later. */
+			result = mount->device->transfer(mount->fd, ptr, run->sub, sector, count, mode);
 			if (result < 0) {
 				result |= TRANSFER_ERROR;
 				break;
@@ -416,6 +444,7 @@ static void fioStatFiller(pfs_cache_t *entry, struct stat *stat)
 	stat->st_private[5] = 0;
 }
 
+/* Removes the entry name of dir and frees the zones of its inode. Releases dir and inode. */
 static int pfsInodeRemove(pfs_cache_t *dir, pfs_cache_t *inode, const char *name)
 {
 	int error = 0;
@@ -429,6 +458,7 @@ static int pfsInodeRemove(pfs_cache_t *dir, pfs_cache_t *inode, const char *name
 	}
 	pfsCacheFree(dir);
 	if (!error) {
+		/* A freed inode is not to be written. */
 		inode->state.fields.flags &= ~PFS_CACHE_FLAG_DIRTY;
 		pfsBitmapFreeInodeBlocks(inode);
 		if (dir->pfsMount->flags & SCE_MT_ROBUST)
@@ -463,6 +493,7 @@ static int _remove(pfs_mount_t *mount, const char *path, int directory)
 			error = -EISDIR;
 		}
 		if (!error) {
+			/* NOTE: bug: a file of user 0 is removed even if the mount is read only. */
 			if (inode->u.inode->uid)
 				error = pfsCheckAccess(inode, ACCESS_WRITE);
 			if (inode->state.fields.nused > 1)
@@ -476,6 +507,7 @@ static int _remove(pfs_mount_t *mount, const char *path, int directory)
 	return pfsFioCheckForLastError(mount, error);
 }
 
+/* Writes the changed sectors in the buffers of the open files, of every mount. */
 static void _sync(void)
 {
 	u_int i;
@@ -488,7 +520,7 @@ static void _sync(void)
 
 			mount->device->transfer(mount->fd, file->buffer.data, buffer->sub, buffer->sector, 1,
 			    ATA_DIR_WRITE);
-			pfsFileSlots[i].buffer.dirty = 0; /* NOTE: bug: ignores write errors */
+			pfsFileSlots[i].buffer.dirty = 0; /* NOTE: bug: even if the write failed: the data is lost */
 		}
 	}
 }
@@ -527,9 +559,14 @@ static int pfsFioDeinit(iop_device_t *dev)
 	return 0;
 }
 
+/* The argument of format(). */
 typedef struct {
-	u_int zone_size, option, fill;
+	u_int zone_size;        /* in bytes */
+	u_int option;           /* FORMAT_OPTION_FILL: fill is given */
+	u_int fill;             /* for pfsFormat() */
 } FormatArgs;
+
+#define FORMAT_OPTION_FILL (('-' << 8) | 'f') /* -f */
 
 static int pfsFioFormat(iop_file_t *f, const char *name, const char *path, void *arg, int length)
 {
@@ -538,7 +575,7 @@ static int pfsFioFormat(iop_file_t *f, const char *name, const char *path, void 
 	pfs_block_device_t *device;
 	int fd, result;
 
-	if (length == sizeof(FormatArgs) && params->option == (('-' << 8) | 'f'))
+	if (length == sizeof(FormatArgs) && params->option == FORMAT_OPTION_FILL)
 		fill = params->fill;
 	device = pfsGetBlockDeviceTable(path);
 	if (!device)
@@ -555,6 +592,7 @@ static int pfsFioFormat(iop_file_t *f, const char *name, const char *path, void 
 	return result;
 }
 
+/* Fails if inode is dir or a directory above it: a directory cannot be moved inside itself. */
 static inline int checkAncestor(pfs_cache_t *dir, pfs_cache_t *inode)
 {
 	int error = 0;
@@ -613,7 +651,7 @@ static inline int _rename(pfs_mount_t *mount, const char *old_path, const char *
 		else if (!directory && INODE_TYPE(target) == FIO_S_IFDIR)
 			error = -EISDIR;
 		else if (target->state.fields.nused > 1)
-			error = -EBUSY;
+			error = -EBUSY; /* NOTE: bug: also for a file renamed to its own name, tested too late */
 		else if (inode == target)
 			goto done;
 	} else if (error == -ENOENT) {
@@ -670,7 +708,10 @@ static inline int _rename(pfs_mount_t *mount, const char *old_path, const char *
 		goto release;
 	}
 discard:
-	/* Discard the modified cache blocks so that they are read again from the disk. */
+	/*
+	 * The changed blocks leave the cache, to be read again from the disk.
+	 * NOTE: bug: earlier changes not written yet are lost.
+	 */
 	if (replaced)
 		replaced->pfsMount = NULL;
 	if (removed)
@@ -810,7 +851,7 @@ static long long pfsFioLseek64(iop_file_t *f, long long offset, int whence)
 	return result;
 }
 
-/* Diagnostic command to write an inode with an invalid checksum. */
+/* Writes the inode with a wrong checksum, so that reading it from the disk fails until it is written again. */
 static int ioctl2InvalidateInode(pfs_cache_t *inode)
 {
 	inode->u.inode->checksum++;
@@ -908,7 +949,7 @@ static int pfsFioRmdir(iop_file_t *f, const char *path)
 	pfs_mount_t *mount;
 	int result;
 
-	if (path[strlen(path)] == '.') /* NOTE: bug: tests the terminator instead of the last character */
+	if (path[strlen(path)] == '.') /* NOTE: bug: tests the terminator: "." gives another error */
 		return -EINVAL;
 	mount = pfsFioGetMountedUnit(f->unit);
 	if (!mount)
@@ -1185,13 +1226,45 @@ static int pfsFioIoctl(iop_file_t *f, int cmd, void *arg)
 	return -1;
 }
 
-static iop_device_ops_t pfsOps = { pfsFioInit, pfsFioDeinit, pfsFioFormat, pfsFioOpen, pfsFioClose, pfsFioRead,
-	pfsFioWrite, pfsFioLseek, pfsFioIoctl, pfsFioRemove, pfsFioMkdir, pfsFioRmdir,
-	(int (*)(iop_file_t *, const char *))pfsFioOpen, pfsFioClose, pfsFioDread, pfsFioGetstat, pfsFioChstat,
-	pfsFioRename, pfsFioChdir, pfsFioSync, pfsFioMount, pfsFioUmount, pfsFioLseek64, pfsFioDevctl, pfsFioSymlink,
-	pfsFioReadlink, pfsFioIoctl2 };
-static iop_device_t pfsFioDev = { "pfs", IOP_DT_FS | IOP_DT_FSEXT, 1, "PFS", &pfsOps };
-static char *pfsFilename;
+static iop_device_ops_t pfsOps = {
+	pfsFioInit,
+	pfsFioDeinit,
+	pfsFioFormat,
+	pfsFioOpen,
+	pfsFioClose,
+	pfsFioRead,
+	pfsFioWrite,
+	pfsFioLseek,
+	pfsFioIoctl,
+	pfsFioRemove,
+	pfsFioMkdir,
+	pfsFioRmdir,
+	(void *)pfsFioOpen,         /* dopen */
+	pfsFioClose,                /* dclose */
+	pfsFioDread,
+	pfsFioGetstat,
+	pfsFioChstat,
+	pfsFioRename,
+	pfsFioChdir,
+	pfsFioSync,
+	pfsFioMount,
+	pfsFioUmount,
+	pfsFioLseek64,
+	pfsFioDevctl,
+	pfsFioSymlink,
+	pfsFioReadlink,
+	pfsFioIoctl2,
+};
+
+static iop_device_t pfsFioDev = {
+	"pfs",
+	IOP_DT_FS | IOP_DT_FSEXT,
+	1,
+	"PFS",
+	&pfsOps,
+};
+
+static char *pfsFilename;       /* the name of the module, for the message of usage */
 
 static int printPfsArgError(void)
 {
@@ -1199,7 +1272,8 @@ static int printPfsArgError(void)
 	return NO_RESIDENT_END;
 }
 
-static void pfsStartupHook(void)
+/* Nothing to set up in the OSD version of the driver. */
+static void pfsOsdInit(void)
 {}
 
 static inline int allocateFileSlots(void)
@@ -1214,15 +1288,15 @@ static inline int allocateFileSlots(void)
 }
 
 #define MIN_BUFFERS 8
-#define MAX_SLOTS 32
+#define MAX_SLOTS 32 /* the most -m and -o allow */
 
 int start(int argc, char **argv)
 {
-	u_int pfsCacheBuf;
+	u_int buffers;
 	char *slash;
 
-	pfsStartupHook();
-	pfsCacheBuf = MIN_BUFFERS;
+	pfsOsdInit();
+	buffers = MIN_BUFFERS;
 	slash = strrchr(*argv, '/');
 	if (!slash)
 		pfsFilename = *argv;
@@ -1239,13 +1313,14 @@ int start(int argc, char **argv)
 			value = strtol(*argv, NULL, 10);
 			pfsConfig.maxMount = (value < 1 || value > MAX_SLOTS) ? pfsConfig.maxMount : value;
 		} else if (!strcmp("-o", *argv)) {
-			value = strtol(*++argv, NULL, 10); /* NOTE: bug: -o and -n neither check nor decrement argc */
+			/* NOTE: bug: the value of -o and -n is not counted: the loop goes past argv. */
+			value = strtol(*++argv, NULL, 10);
 			pfsConfig.maxOpen = (value < 1 || value > MAX_SLOTS) ? pfsConfig.maxOpen : value;
 		} else if (!strcmp("-n", *argv)) {
 			value = strtol(*++argv, NULL, 10);
-			if (value > pfsCacheBuf)
-				pfsCacheBuf = value;
-			if (pfsCacheBuf > MAX_BUFFERS) {
+			if (value > buffers)
+				buffers = value;
+			if (buffers > MAX_BUFFERS) {
 				printf("pfs: error: number of buffers larger than 127.\n");
 				return -EINVAL;
 			}
@@ -1253,14 +1328,14 @@ int start(int argc, char **argv)
 			return printPfsArgError();
 		}
 	}
-	printf("pfs: max mount %d, max open %d, %d bufs\n", pfsConfig.maxMount, pfsConfig.maxOpen, pfsCacheBuf);
-	if (pfsCacheBuf < 2 * pfsConfig.maxOpen + MIN_BUFFERS)
+	printf("pfs: max mount %d, max open %d, %d bufs\n", pfsConfig.maxMount, pfsConfig.maxOpen, buffers);
+	if (buffers < 2 * pfsConfig.maxOpen + MIN_BUFFERS)
 		printf("pfs: warning: you may need %d buffers, but I have only %d.\n",
-		    2 * pfsConfig.maxOpen + MIN_BUFFERS, pfsCacheBuf);
+		    2 * pfsConfig.maxOpen + MIN_BUFFERS, buffers);
 	if (sizeof(pfs_inode_t) != BLOCK_SIZE)
 		printf("pfs: error: invalied desc size, %d\n", sizeof(pfs_inode_t));
 	if (pfsAllocMountBuffer(pfsConfig.maxMount) < 0 || allocateFileSlots() < 0
-	    || pfsCacheInit(pfsCacheBuf, geometry.block_size) < 0)
+	    || pfsCacheInit(buffers, geometry.block_size) < 0)
 		return NO_RESIDENT_END;
 	DelDrv("pfs");
 	if (AddDrv(&pfsFioDev))

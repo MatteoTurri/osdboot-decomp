@@ -1,11 +1,18 @@
-/* Metadata cache. Entries without references stay on the circular free list. */
+/*
+ * The cache of the metadata. Blocks are held by reference: one without references is still valid, but goes
+ * on the free list, from which the buffers are taken for other blocks, the least recently used first.
+ */
 #include <stdio.h>
 #include <sysclib.h>
 #include "pfs.h"
 
-static pfs_cache_t *pfsCacheBuf;
+static pfs_cache_t *pfsCacheBuf;    /* the head of the free list, then the buffers */
 static u_int pfsCacheNumBuffers;
 
+/*
+ * Reads or writes a block, and checks a descriptor that is read. The first error is recorded on the
+ * disk and in the mount, which then transfers no more blocks.
+ */
 static int pfsCacheTransfer(pfs_cache_t *entry, int mode)
 {
 	pfs_mount_t *mount = entry->pfsMount;
@@ -34,10 +41,11 @@ static int pfsCacheTransfer(pfs_cache_t *entry, int mode)
 			mount->error = result;
 		}
 	}
-	entry->state.fields.flags &= ~PFS_CACHE_FLAG_DIRTY;    /* NOTE: bug: clears dirty even on failure */
+	entry->state.fields.flags &= ~PFS_CACHE_FLAG_DIRTY;    /* NOTE: bug: the change is lost if the write failed */
 	return mount->error;
 }
 
+/* Writes the changed blocks of a mount: first all of them to the log, then each to its place. */
 void pfsCacheFlushAllDirty(pfs_mount_t *mount)
 {
 	u_int i;
@@ -47,7 +55,7 @@ void pfsCacheFlushAllDirty(pfs_mount_t *mount)
 		if (pfsCacheBuf[i].pfsMount == mount && (pfsCacheBuf[i].state.fields.flags & PFS_CACHE_FLAG_DIRTY))
 			pfsCacheTransfer(&pfsCacheBuf[i], ATA_DIR_WRITE);
 	}
-	pfsJournalReset(mount);    /* NOTE: bug: the log is discarded even if a cache write failed */
+	pfsJournalReset(mount);    /* NOTE: bug: the log, still good, is cleared even if a write failed */
 }
 
 void pfsCacheClose(pfs_mount_t *mount)
@@ -60,6 +68,7 @@ void pfsCacheClose(pfs_mount_t *mount)
 			pfsCacheBuf[i].pfsMount = NULL;
 }
 
+/* Drops the changes to the blocks from start to end, excluded, whose zones are now free. */
 void pfsCacheMarkClean(pfs_mount_t *mount, u_int sub, u_int start, u_int end)
 {
 	u_int i;
@@ -72,8 +81,10 @@ void pfsCacheMarkClean(pfs_mount_t *mount, u_int sub, u_int start, u_int end)
 	}
 }
 
+/* Whether the free list is empty: every buffer is in use. */
 #define EMPTY(list) ((list)->link.prev == &(list)->link && (list)->link.prev->next == (list)->link.prev)
 
+/* Takes the first buffer of the free list. If it holds a change, all those of its mount are written. */
 static pfs_cache_t *pfsCacheAlloc(pfs_mount_t *mount, u_int sub, u_int block, int flags, int *error)
 {
 	pfs_cache_t *entry;
@@ -112,6 +123,10 @@ static inline pfs_cache_t *pfsCacheFind(pfs_mount_t *mount, u_int sub, u_int blo
 	return NULL;
 }
 
+/*
+ * Returns a block of partition sub with a new reference. It is read from the disk unless it is in the cache
+ * or flags has PFS_CACHE_FLAG_NOLOAD. Its type becomes the one in flags.
+ */
 pfs_cache_t *pfsCacheGetData(pfs_mount_t *mount, u_int sub, u_int block, int flags, int *error)
 {
 	pfs_cache_t *entry;
@@ -135,6 +150,7 @@ pfs_cache_t *pfsCacheGetData(pfs_mount_t *mount, u_int sub, u_int block, int fla
 	return entry;
 }
 
+/* Drops a reference. A buffer that holds no block goes to the head of the free list, to be used first. */
 void pfsCacheFree(pfs_cache_t *entry)
 {
 	if (!entry) {
@@ -162,6 +178,7 @@ pfs_cache_t *pfsCacheUsedAdd(pfs_cache_t *entry)
 	return entry;
 }
 
+/* Takes a buffer that is not a block of the cache, for direct transfers; pfsCacheFree() gives it back. */
 pfs_cache_t *pfsCacheAllocClean(int *error)
 {
 	*error = 0;

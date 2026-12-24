@@ -18,6 +18,7 @@ list_t *list_remove(list_t *item)
 	return item;
 }
 
+/* Unused. */
 void list_foreach(list_t *head, void (*func)(list_t *))
 {
 	list_t *p;

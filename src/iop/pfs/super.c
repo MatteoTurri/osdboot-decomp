@@ -1,21 +1,29 @@
-/* Superblock, journal placement and mounted partitions. */
+/* The superblock, the format of a partition and the mounted file systems. */
 #include <stdio.h>
 #include <sysclib.h>
 #include "pfs.h"
 
+/* In bytes. */
 #define MIN_ZONE 2048
 #define MAX_ZONE (128 * 1024)
-#define LOG_SIZE (128 * 1024)
+#define LOG_SIZE (128 * 1024) /* the list and MAX_BUFFERS blocks */
+
 #define ROOT_MODE (FIO_S_IFDIR | 0777)
 
 typedef struct {
-	u_int magic, version, driver, status;
-	u_int zone_size, sub_count;
-	pfs_blockinfo_t log, root;
+	u_int magic; /* PFS_SUPER_MAGIC */
+	u_int version; /* PFS_FORMAT_VERSION */
+	u_int driver; /* the PFS_VERSION that made it */
+	u_int status; /* PFS_FSCK_STAT_* */
+	u_int zone_size; /* in bytes */
+	u_int sub_count; /* the sub-partitions formatted so far */
+	pfs_blockinfo_t log;
+	pfs_blockinfo_t root; /* the inode of the root */
 } pfs_super_block_t;
 
 static pfs_mount_t *pfsMountBuf;
 
+/* Sets, clears or tests the bits of mask in the status of the superblock, read into data. */
 int pfsFsckStat(pfs_mount_t *mount, void *data, u_int mask, int operation)
 {
 	pfs_super_block_t *super = data;
@@ -69,6 +77,7 @@ static inline int format_root(pfs_block_device_t *device, int fd, pfs_super_bloc
 	return error;
 }
 
+/* Makes an empty file system. The superblock is written last. For fill see pfsFormatSub(). */
 int pfsFormat(pfs_block_device_t *device, int fd, u_int zone_size, u_int fill)
 {
 	u_int subs = device->sub_count(fd);
@@ -95,7 +104,7 @@ int pfsFormat(pfs_block_device_t *device, int fd, u_int zone_size, u_int fill)
 		u_int zones = pfsGetBitmapSizeBlocks(shift, sectors);
 		u_int base = PFS_SUPER_SECTOR >> shift;
 
-		zones += 1; /* Include the superblock zone. */
+		zones += 1; /* the zone of the superblock */
 		super->log.number = base + zones;
 	}
 	super->log.count = LOG_SIZE / zone_size ? LOG_SIZE / zone_size : 1;    /* redundant as written */
@@ -130,6 +139,7 @@ out:
 	return error;
 }
 
+/* Adds to the file system the sub-partitions made after it, up to subs. */
 static int pfsUpdateSuperBlock(pfs_mount_t *mount, pfs_super_block_t *super, u_int subs)
 {
 	u_int shift = pfsGetScale(super->zone_size, SECTOR_SIZE);
@@ -189,7 +199,7 @@ static int pfsMountSuperBlock(pfs_mount_t *mount)
 		mount->zones = 0;
 		mount->uid = 0;
 		mount->gid = 0;
-		pfsJournalRestore(mount);    /* NOTE: bug: a journal recovery error does not abort the mount */
+		pfsJournalRestore(mount);    /* NOTE: bug: mounts a file system left half updated on an error */
 		for (i = 0; i < mount->sub_count + 1; i++) {
 			mount->zones += mount->device->size(mount->fd, i) >> mount->sector_shift;
 			mount->free_by_sub[i] = pfsBitmapCalcFreeZones(mount, i);

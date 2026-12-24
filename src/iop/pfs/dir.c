@@ -1,24 +1,32 @@
-/* Directory records share a sector. A deletion can add space to the preceding record. */
+/*
+ * Directories and paths. The entries of a directory are records that fill its sectors: the last one of a
+ * sector has the free space in its length, and none goes over two sectors. A removed entry leaves its
+ * space to the record before it; the first of a sector stays, empty.
+ */
 #include <stdio.h>
 #include <sysclib.h>
 #include "pfs.h"
 
 typedef struct {
-	u_int number;
-	u_char sub, len;
+	u_int number; /* the zone of the inode; 0 in an empty record */
+	u_char sub; /* the partition of the inode */
+	u_char len; /* of the name; 0 in an empty record */
 	u_short alloc; /* file type in the upper four bits, record size in the lower twelve */
-	char name[0];
+	char name[0]; /* without a terminator */
 } pfs_dentry_t;
 
-#define DIR_FIND 0
-#define DIR_SPACE 1
-#define DIR_NONEMPTY 2
+/* What pfsGetDentry() looks for. */
+#define DIR_FIND 0 /* the entry name */
+#define DIR_SPACE 1 /* a record with room for name */
+#define DIR_NONEMPTY 2 /* an entry besides "." and ".." */
+
 #define DIR_LENGTH_MASK 0x0fff
 #define DIR_LENGTH(e) ((e)->alloc & DIR_LENGTH_MASK)
 #define DIR_USED(n) RECORD_SIZE(sizeof(pfs_dentry_t) + (n))
+/* The second word of the record of a directory, without its partition. */
 #define DIR_HEADER(n, size) (((FIO_S_IFDIR | (size)) << 16) | ((n) << 8))
 
-static int pfsSymbolicLinks = 0;
+static int pfsSymbolicLinks = 0; /* links being followed, one inside the other */
 
 static inline int is_child_entry(pfs_dentry_t *entry)
 {
@@ -34,6 +42,7 @@ static inline int same_name(pfs_dentry_t *entry, const char *name, u_int len)
 	return !memcmp(name, entry->name, entry->len);
 }
 
+/* Finds a record of a directory: returns its block, with a reference, and its place in out and offset. */
 static pfs_cache_t *pfsGetDentry(pfs_cache_t *dir, const char *name, pfs_dentry_t **out, u_int *offset, int operation)
 {
 	pfs_blockpos_t pos;
@@ -165,6 +174,10 @@ static pfs_cache_t *pfsFillDentry(pfs_cache_t *data, pfs_dentry_t *entry, const 
 	return data;
 }
 
+/*
+ * Adds an entry in the free space of a record, or in a new sector. Returns the block changed, which the
+ * caller marks dirty.
+ */
 pfs_cache_t *pfsDirAddEntry(pfs_cache_t *dir, const char *name, pfs_blockinfo_t *run, u_short mode, int *error)
 {
 	pfs_dentry_t *entry;
@@ -193,6 +206,7 @@ pfs_cache_t *pfsDirAddEntry(pfs_cache_t *dir, const char *name, pfs_blockinfo_t 
 	return NULL;
 }
 
+/* Removes an entry; the last sector goes too if it was its only one. Returns the block as pfsDirAddEntry(). */
 pfs_cache_t *pfsDirRemoveEntry(pfs_cache_t *dir, const char *name)
 {
 	pfs_dentry_t *entry;
@@ -233,6 +247,7 @@ static inline pfs_cache_t *find_child_entry(pfs_cache_t *dir, pfs_dentry_t **ent
 	return pfsGetDentry(dir, NULL, entry, offset, DIR_NONEMPTY);
 }
 
+/* Returns 1 if the directory is empty. */
 int pfsCheckDirForFiles(pfs_cache_t *dir)
 {
 	pfs_dentry_t *entry;
@@ -246,6 +261,7 @@ int pfsCheckDirForFiles(pfs_cache_t *dir)
 	return 1;
 }
 
+/* The inode of name in dir: dir itself for an empty name, and for ".." in the root. */
 pfs_cache_t *pfsInodeGetFileInDir(pfs_cache_t *dir, const char *name, int *error)
 {
 	pfs_dentry_t *entry;
@@ -263,7 +279,7 @@ pfs_cache_t *pfsInodeGetFileInDir(pfs_cache_t *dir, const char *name, int *error
 	if (*error >= 0) {
 		data = pfsGetDentry(dir, name, &entry, &offset, DIR_FIND);
 		if (data) {
-			/* The record is read after release, before the next cache allocation. */
+			/* A released block stays valid until the next one is taken. */
 			pfsCacheFree(data);
 			inode = pfsInodeGetData(dir->pfsMount, entry->sub, entry->number, error);
 			if (inode)
@@ -275,6 +291,7 @@ pfs_cache_t *pfsInodeGetFileInDir(pfs_cache_t *dir, const char *name, int *error
 	return NULL;
 }
 
+/* Copies the first component of path to name; returns the rest, from the next component on. */
 static const char *pfsSplitPath(const char *path, char *name, int *error)
 {
 	int i = 0, len = 0;
@@ -282,7 +299,7 @@ static const char *pfsSplitPath(const char *path, char *name, int *error)
 	while (path[i] == '/')
 		i++;
 	while (i < PATH_MAX && path[i] != '/' && path[i]) {
-		if (len < NAME_MAX)    /* NOTE: bug: silently truncates long components */
+		if (len < NAME_MAX)    /* NOTE: bug: a longer name is cut, and may be that of another file */
 			name[len++] = path[i];
 		i++;
 	}
@@ -297,8 +314,10 @@ static const char *pfsSplitPath(const char *path, char *name, int *error)
 	return path + i;
 }
 
-/* Relative targets start in the directory containing the link.
- * pfsInodeGetFile takes ownership of that directory reference. */
+/*
+ * Relative targets start in the directory containing the link.
+ * pfsInodeGetFile() takes ownership of that directory reference.
+ */
 static inline pfs_cache_t *follow_link(pfs_mount_t *mount, pfs_cache_t *base, pfs_cache_t *link, int *error)
 {
 	pfs_cache_t *target;
@@ -309,6 +328,10 @@ static inline pfs_cache_t *follow_link(pfs_mount_t *mount, pfs_cache_t *base, pf
 	return target;
 }
 
+/*
+ * The directory of the last component of path, which goes to name. Links on the way are followed. A relative
+ * path starts from base, whose reference is taken over, or from the current directory if base is NULL.
+ */
 pfs_cache_t *pfsInodeGetParent(pfs_mount_t *mount, pfs_cache_t *base, const char *path, char *name, int *error)
 {
 	pfs_cache_t *next, *parent;
@@ -332,7 +355,7 @@ pfs_cache_t *pfsInodeGetParent(pfs_mount_t *mount, pfs_cache_t *base, const char
 	do {
 		path = pfsSplitPath(path, name, error);
 		if (!path) {
-			parent = NULL;    /* NOTE: bug: a path length error leaks the reference to base */
+			parent = NULL;    /* NOTE: bug: the reference to base is lost, and it stays busy */
 		} else if (!*path) {
 			if (INODE_TYPE(base) == FIO_S_IFDIR) {
 				parent = base;
@@ -383,6 +406,10 @@ pfs_cache_t *pfsInodeGetFile(pfs_mount_t *mount, pfs_cache_t *base, const char *
 	return inode;
 }
 
+/*
+ * Reads the entry at pos, or the first one after it that is not empty, and moves pos and offset past it.
+ * Returns the length of the name, 0 at the end.
+ */
 int pfsGetNextDentry(pfs_cache_t *dir, pfs_blockpos_t *pos, u_int *offset, char *name, pfs_blockinfo_t *run)
 {
 	int error;

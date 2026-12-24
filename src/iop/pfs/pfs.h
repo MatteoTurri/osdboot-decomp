@@ -1,4 +1,15 @@
-/* PFS on APA partitions. A zone is the allocation unit, a block the cache unit. */
+/*
+ * PFS, the file system inside an APA partition and its sub-partitions. Its units:
+ *
+ *   sector   512 bytes, the unit of the drive
+ *   block    1 KB, the unit of the metadata and of the cache
+ *   zone     2 to 128 KB, a power of two chosen by format(), the unit of allocation
+ *   segment  a run of zones of one partition
+ *
+ * In the main partition the zones after the reserved area are the superblock, the bitmap, the log, the
+ * inode of the root and its first entries. In a sub-partition the first zone is not used and the bitmap
+ * follows it.
+ */
 #ifndef PFS_H
 #define PFS_H
 
@@ -11,25 +22,26 @@
 #define PFS_VERSION         0x0201
 
 #define SECTOR_SIZE         APA_SECTOR_SIZE
-#define BLOCK_SIZE          1024        /* a block of metadata, the unit of the cache */
-#define MAX_BUFFERS         127         /* the most blocks the cache and the journal hold */
+#define BLOCK_SIZE          1024
+#define MAX_BUFFERS         127         /* the most blocks of the cache: the log has room for as many */
 
-/* the superblock, after the reserved area of the main partition, and its copy */
+/* The superblock, after the reserved area of the main partition, and its copy. */
 #define PFS_SUPER_SECTOR        APA_MAIN_RESERVED
 #define PFS_SUPER_BACKUP_SECTOR (PFS_SUPER_SECTOR + 1)
 
+/* The magic numbers, as text from the high byte down: on the disk the letters are reversed. */
 #define PFS_SUPER_MAGIC     0x50465300  /* "PFS" */
 #define PFS_JOURNAL_MAGIC   0x5046534c  /* "PFSL" */
-#define PFS_SEGD_MAGIC      0x53454744  /* "SEGD": a direct segment descriptor, the inode */
+#define PFS_SEGD_MAGIC      0x53454744  /* "SEGD": the direct segment descriptor, the inode */
 #define PFS_SEGI_MAGIC      0x53454749  /* "SEGI": an indirect one */
 #define PFS_FORMAT_VERSION  3
 
-#define PFS_INODE_MAX_BLOCKS    114     /* the segments in the inode */
+#define PFS_INODE_MAX_BLOCKS    114     /* the segments in an inode */
 #define INDIRECT_COUNT          123     /* the segments in an indirect descriptor */
 #define FIRST_DATA_SEGMENT      1       /* segment 0 of a descriptor is the descriptor itself */
-#define INITIAL_RUN_ZONES       2       /* prefer space for the inode and the first data zone */
+#define INITIAL_RUN_ZONES       2       /* an inode and the zone after it, normally for the entries of a directory */
 
-/* pfs_cache_t flags: the state of the block, then what it holds */
+/* The flags of pfs_cache_t: the state of the block, then what it holds. */
 #define PFS_CACHE_FLAG_DIRTY        0x01
 #define PFS_CACHE_FLAG_NOLOAD       0x02    /* to pfsCacheGetData(): do not read the block */
 #define PFS_CACHE_FLAG_MASKSTATUS   0x0f
@@ -38,30 +50,39 @@
 #define PFS_CACHE_FLAG_BITMAP       0x40
 #define PFS_CACHE_FLAG_MASKTYPE     0xf0
 
-/* pfs_mount_t flags: the SCE_MT_* flags of mount(), and */
-#define PFS_MOUNT_BUSY      0x8000
+/*
+ * A flag of pfs_mount_t, besides the SCE_MT_* of mount(). With SCE_MT_ROBUST the changes are written at the
+ * end of most calls; without it they wait for sync(), umount(), PDIOC_CLOSEALL or the reuse of a changed
+ * buffer.
+ */
+#define PFS_MOUNT_BUSY      0x8000      /* the unit is mounted */
 
-/* the status word of the superblock */
-#define PFS_FSCK_STAT_WRITE_ERROR   0x01
-#define PFS_FSCK_STAT_ERRORS_FIXED  0x02
+/* The status word of the superblock. */
+#define PFS_FSCK_STAT_WRITE_ERROR   0x01    /* a block could not be read or written, or is not valid */
+#define PFS_FSCK_STAT_ERRORS_FIXED  0x02    /* never set here; devctl() reads and clears it */
 
-/* what pfsFsckStat() does with it */
+/* What pfsFsckStat() does with it. */
 #define PFS_MODE_SET_FLAG       0
 #define PFS_MODE_REMOVE_FLAG    1
 #define PFS_MODE_CHECK_FLAG     2
 
-#define MODE_PERMS          0x0fff
+#define MODE_PERMS          0x0fff      /* the mode without the type of the file */
+
+/* The accesses pfsCheckAccess() is asked for. */
 #define ACCESS_EXEC         1
 #define ACCESS_WRITE        2
 #define ACCESS_READ         4
 #define ACCESS_ALL          (ACCESS_READ | ACCESS_WRITE | ACCESS_EXEC)
+
 #define INODE_TYPE(entry)   ((entry)->u.inode->mode & FIO_S_IFMT)
-/* a symbolic link keeps its target in its segments, after the descriptor's own */
+/* A symbolic link keeps its target in the inode, in place of the segments after the first. */
 #define LINK_PATH(entry)    ((char *)&(entry)->u.inode->data[FIRST_DATA_SEGMENT])
 
-#define EXPAND_IF_NEEDED    0
+/* The preallocate of pfsAllocZones(). */
+#define EXPAND_IF_NEEDED    0           /* only if the zones of the file are not enough */
 #define EXPAND_PREALLOCATE  1
-#define MAX_RUN             0xffff
+
+#define MAX_RUN             0xffff      /* the most zones of a segment */
 #define ZONES_FOR(bytes, unit) ((((bytes) + ((unit) - 1)) & ~((unit) - 1)) / (unit))
 
 /* Directory entries and extended attributes are aligned to four bytes. */
@@ -70,12 +91,12 @@
 
 #define NAME_MAX            255
 #define PATH_MAX            1024
-#define MAX_LINKS           4
+#define MAX_LINKS           4           /* the most symbolic links that lead to one another */
 
-/* st_attr */
+/* The attr of an inode, st_attr. */
 #define PFS_FIO_ATTR_SUBDIR 0x0020
-#define PFS_FIO_ATTR_CLOSED 0x0080
-/* New directories receive both bits. chstat preserves them on all inodes. */
+#define PFS_FIO_ATTR_CLOSED 0x0080      /* off while a file is open for writing */
+/* New directories receive both bits. chstat() preserves them on all inodes. */
 #define ATTR_PROTECTED      (PFS_FIO_ATTR_CLOSED | PFS_FIO_ATTR_SUBDIR)
 
 /* ioctl2() */
@@ -99,73 +120,95 @@
 
 typedef unsigned long long u64;
 
+/* A date of the real-time clock, in binary. */
 typedef struct {
 	u_char unused_00; /* unused, but part of the layout */
 	u_char sec, min, hour, day, month;
 	u_short year;
 } pfs_datetime_t;
 
+/* A segment. */
 typedef struct {
-	u_int number;          /* first zone in this partition */
-	u_short sub, count;    /* partition index (0 for main), number of zones */
+	u_int number;          /* its first zone, from the start of the partition */
+	u_short sub, count;    /* the partition, 0 for the main one, and the number of zones */
 } pfs_blockinfo_t;
 
-/* Both kinds start alike. Only a direct descriptor ends in file metadata. */
+/*
+ * A segment descriptor, in the first block of a zone of its own. The first one of a file is its inode,
+ * the next ones, linked in a list, are indirect. Both kinds start alike.
+ */
 typedef struct {
-	u_int checksum, magic;
-	pfs_blockinfo_t owner, next, previous, reserved_link;
-	pfs_blockinfo_t data[0];
+	u_int checksum;                 /* pfsInodeCheckSum() */
+	u_int magic;                    /* PFS_SEGI_MAGIC */
+	pfs_blockinfo_t owner;          /* the inode */
+	pfs_blockinfo_t next;           /* the next descriptor; in the last one 0, or old after pfsFreeZones() */
+	pfs_blockinfo_t previous;
+	pfs_blockinfo_t reserved_link;
+	pfs_blockinfo_t data[0];        /* INDIRECT_COUNT of them, the first for the descriptor itself */
 } pfs_segdesc_t;
 
 typedef struct {
-	u_int checksum, magic;
-	pfs_blockinfo_t self, next, last, reserved_link;
-	pfs_blockinfo_t data[PFS_INODE_MAX_BLOCKS];
-	u_short mode, attr, uid, gid;
+	u_int checksum;                 /* pfsInodeCheckSum() */
+	u_int magic;                    /* PFS_SEGD_MAGIC */
+	pfs_blockinfo_t self;
+	pfs_blockinfo_t next;           /* the first indirect descriptor; without any 0, or an old one */
+	pfs_blockinfo_t last;           /* the last descriptor, the inode itself without others */
+	pfs_blockinfo_t reserved_link;
+	pfs_blockinfo_t data[PFS_INODE_MAX_BLOCKS];     /* the first for the inode itself */
+	u_short mode;                   /* FIO_S_* */
+	u_short attr;                   /* PFS_FIO_ATTR_* */
+	u_short uid, gid;
 	pfs_datetime_t atime, ctime, mtime;
-	u64 size;
-	u_int allocated_zones, segments, descriptors;
-	u_int alloc_sub; /* round-robin cursor for new subdirectories */
+	u64 size;                       /* in bytes */
+	u_int allocated_zones;          /* with those of the descriptors */
+	u_int segments;                 /* in all the descriptors, with their own */
+	u_int descriptors;              /* the inode and the indirect ones */
+	u_int alloc_sub;                /* a directory: the round-robin cursor for the ones made in it */
 	u_int reserved[4];
 } pfs_inode_t;
 
-/* the driver of the partitions under the file system */
+/* The driver of the partitions under the file system. */
 typedef struct {
 	const char *name;
+	/* Moves count sectors of partition sub; mode is ATA_DIR_*. */
 	int (*transfer)(int fd, void *buf, u_int sub, u_int sector, u_int count, int mode);
 	int (*sub_count)(int fd);
-	u_int (*size)(int fd, u_int sub);
-	int (*mark_error)(int fd);
+	u_int (*size)(int fd, u_int sub);       /* in sectors */
+	int (*mark_error)(int fd);              /* marks the partition as damaged */
 	int (*flush)(int fd);
 } pfs_block_device_t;
 
-/* a mounted partition */
+/* A mounted file system. */
 typedef struct {
 	pfs_block_device_t *device;
-	int fd;
+	int fd;                 /* the partition, open on device */
 	u_int flags;            /* SCE_MT_*, PFS_MOUNT_BUSY */
-	u_int zones, free_zones;
+	u_int zones, free_zones;        /* in all the partitions */
 	u_int sector_shift, block_shift; /* zone to sector and zone to cache block */
-	u_int zone_size, sub_count;
-	pfs_blockinfo_t root, log, current;
-	int error;              /* first error recorded by pfsCacheTransfer */
+	u_int zone_size;        /* in bytes */
+	u_int sub_count;        /* sub-partitions, besides the main one */
+	pfs_blockinfo_t root;
+	pfs_blockinfo_t log;
+	pfs_blockinfo_t current;        /* the inode of the current directory */
+	int error;              /* first error recorded by pfsCacheTransfer() */
 	u_short uid, gid;       /* of the files made, PDIOC_SETUID and PDIOC_SETGID */
 	u_int free_by_sub[APA_MAXSUB + 1];
 } pfs_mount_t;
 
+/* An extended attribute: the key, then the value, neither with a terminator. */
 typedef struct {
-	u_char key_len, value_len;
-	u_short length;
+	u_char key_len, value_len;      /* key_len is 0 in an empty record */
+	u_short length;                 /* of the record, with the free bytes at its end */
 	char data[0];
 } pfs_aentry_t;
 
-/* a link of a circular list, and the head of one */
+/* A link of a circular list, and the head of one. */
 typedef struct list {
 	struct list *next;
 	struct list *prev;
 } list_t;
 
-/* a block of metadata held in memory */
+/* A block of metadata held in memory. */
 typedef struct pfs_cache {
 	list_t link;            /* on the list of the free ones, while unused */
 	union {
@@ -176,7 +219,7 @@ typedef struct pfs_cache {
 		u_int word;         /* both, as one word */
 	} state;
 	pfs_mount_t *pfsMount;  /* NULL for unassigned or temporary buffers */
-	u_int sub, block;
+	u_int sub, block;       /* the partition, and the block from its start */
 	union {
 		void *data;
 		pfs_inode_t *inode;
@@ -192,17 +235,20 @@ static inline void pfsCacheMarkDirty(pfs_cache_t *entry)
 	entry->state.fields.flags |= PFS_CACHE_FLAG_DIRTY;
 }
 
+/* A block in bytes, in sectors as a shift, and in the zones it covers as a part of the bitmap. */
 typedef struct {
 	u_int block_size, sector_shift, bits_per_block;
 } BlockGeometry;
 
+/* A position in a file. */
 typedef struct {
-	pfs_cache_t *entry;
+	pfs_cache_t *entry;     /* the descriptor that holds the segment, with a reference */
 	u_int segment;  /* index across all descriptors, including their own slots */
 	u_int zone;     /* zone within the segment */
 	u_int offset;   /* byte within the zone */
 } pfs_blockpos_t;
 
+/* The options -m and -o: file systems mounted and files open at once. */
 typedef struct {
 	u_int maxMount, maxOpen;
 } pfs_config_t;
@@ -214,11 +260,11 @@ pfs_block_device_t *pfsGetBlockDeviceTable(const char *path);
 
 void list_insert(list_t *pos, list_t *item);
 list_t *list_remove(list_t *item);
-void list_foreach(list_t *head, void (*func)(list_t *));
+void list_foreach(list_t *head, void (*func)(list_t *));    /* unused */
 
 int pfsGetTime(pfs_datetime_t *tm);
 void *pfsAllocMem(int size);
-void pfsFreeMem(void *ptr);
+void pfsFreeMem(void *ptr);    /* unused */
 void pfsPrintBitmap(u_char *data);
 u_int pfsGetScale(u_int size, u_int unit);
 
@@ -266,7 +312,7 @@ int pfsAllocMountBuffer(u_int count);
 u_int pfsBitmapCalcFreeZones(pfs_mount_t *mount, u_int sub);
 u_int pfsGetBitmapSizeBlocks(u_int shift, u_int sectors);
 int pfsFormatSub(pfs_block_device_t *device, int fd, u_int sub, int reserved, u_int shift, u_int fill);
-int pfsBitmapSearchFreeZone(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int maximum);
+int pfsBitmapSearchFreeZone(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int preferred);
 u_int pfsBitmapAllocateAdditionalZones(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int count);
 void pfsBitmapFreeBlockSegment(pfs_mount_t *mount, pfs_blockinfo_t *run);
 void zshow(pfs_mount_t *mount);

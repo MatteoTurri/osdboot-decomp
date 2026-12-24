@@ -1,18 +1,25 @@
-/* Each bit represents a zone. The main partition has a reserved area before its bitmap. */
+/*
+ * The bitmap of the zones, one for each partition: a bit is set for a zone in use. It starts at the second
+ * zone of the partition, or, in the main one, at the second after the reserved area.
+ */
 #include <stdio.h>
 #include "pfs.h"
 
 #define MARK_ALLOCATED 0
 #define MARK_FREE 1
 #define WORD_BITS 32
-#define MAX_SEARCH_RUN 32 /* cap on the preferred run length, in zones */
 #define WORD_MASK (WORD_BITS - 1)
+#define MAX_SEARCH_RUN 32 /* cap on the preferred run length, in zones */
+
+/* The end of the blocks of the bitmap, and the bytes used in the current one. */
 #define MAP_END(map) ((map).full_blocks + ((map).tail_bits != 0))
 #define MAP_BYTES(map) ((map).index == (map).full_blocks ? (map).tail_bits / 8 : geometry.block_size)
 
+/* The place of a zone in the bitmap of its partition, and the size of the bitmap. */
 typedef struct {
-	u_int index, word, bit;
-	u_int full_blocks, tail_bits;
+	u_int index, word, bit; /* the block, the word in it and the bit */
+	u_int full_blocks;
+	u_int tail_bits; /* zones in the last block, when it is not full */
 } pfs_bitmapInfo_t;
 
 static void pfsBitmapSetupInfo(pfs_mount_t *mount, pfs_bitmapInfo_t *map, u_int sub, u_int zone)
@@ -37,6 +44,7 @@ static inline pfs_cache_t *pfsBitmapGetChunk(pfs_mount_t *mount, u_int sub, u_in
 	return pfsCacheGetData(mount, sub, number, PFS_CACHE_FLAG_BITMAP, &error);
 }
 
+/* Marks count zones as in use or free, from the bit given in the block entry, which it releases. */
 static void pfsBitmapAllocFree(pfs_cache_t *entry, int release, u_int sub, u_int index, u_int word, u_int bit,
     u_int count)
 {
@@ -68,6 +76,10 @@ static void pfsBitmapAllocFree(pfs_cache_t *entry, int release, u_int sub, u_int
 	}
 }
 
+/*
+ * Finds length free zones in a row, from run on to the end of its partition, and allocates the first
+ * run->count of them, or all if they are fewer. Sets run to them and returns 1, or 0 if there are none.
+ */
 static int pfsBitmapAllocZones(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int length)
 {
 	pfs_bitmapInfo_t map;
@@ -97,7 +109,7 @@ static int pfsBitmapAllocZones(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int l
 						    + start_word * WORD_BITS + start_bit;
 						if (found < run->count)
 							run->count = found;
-						/* On the main partition the reserved area forces another lookup. */
+						/* Always true in the main partition: the same block is taken again. */
 						if (entry->block != (1 << mount->block_shift) + start_block) {
 							pfsCacheFree(entry);
 							entry = pfsBitmapGetChunk(mount, run->sub, start_block);
@@ -116,7 +128,12 @@ static int pfsBitmapAllocZones(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int l
 	return 0;
 }
 
-int pfsBitmapSearchFreeZone(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int maximum)
+/*
+ * Allocates up to run->count zones and sets run to them. They are the start of the first run, from run on, of
+ * preferred free zones, MAX_SEARCH_RUN at most, or of run->count if that is more, so that the segment can grow
+ * in place. If there is none the length is halved, down to 1; then the other partitions follow in turn.
+ */
+int pfsBitmapSearchFreeZone(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int preferred)
 {
 	int remaining = mount->sub_count + 1;
 	u_int length, limit;
@@ -124,8 +141,8 @@ int pfsBitmapSearchFreeZone(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int maxi
 	if (run->sub >= remaining)
 		run->sub = 0;
 	if (run->number)
-		remaining++;
-	limit = maximum > MAX_SEARCH_RUN ? MAX_SEARCH_RUN : maximum;
+		remaining++;    /* the zones before run come last */
+	limit = preferred > MAX_SEARCH_RUN ? MAX_SEARCH_RUN : preferred;
 	if (limit < run->count)
 		limit = run->count;
 	while (remaining--) {
@@ -144,6 +161,7 @@ int pfsBitmapSearchFreeZone(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int maxi
 	return -ENOSPC;
 }
 
+/* Allocates up to count free zones right after run, and returns how many. The caller changes run->count. */
 u_int pfsBitmapAllocateAdditionalZones(pfs_mount_t *mount, pfs_blockinfo_t *run, u_int count)
 {
 	pfs_bitmapInfo_t map;
@@ -195,7 +213,7 @@ void pfsBitmapFreeBlockSegment(pfs_mount_t *mount, pfs_blockinfo_t *run)
 	}
 }
 
-/* Number of zero bits in each nibble. */
+/* The number of zero bits in each nibble. */
 static u_int free_bits[] = { 4, 3, 3, 2, 3, 2, 2, 1, 3, 2, 2, 1, 2, 1, 1, 0 };
 
 u_int pfsBitmapCalcFreeZones(pfs_mount_t *mount, u_int sub)
@@ -276,6 +294,10 @@ u_int pfsGetBitmapSizeBlocks(u_int shift, u_int sectors)
 	return size / unit + (size % unit != 0);
 }
 
+/*
+ * Writes the bitmap of partition sub, with the first reserved zones and its own in use. reserved is 1 for a
+ * sub-partition, more for the main one. Its words are fill at first: 0 leaves the other zones free.
+ */
 int pfsFormatSub(pfs_block_device_t *device, int fd, u_int sub, int reserved, u_int shift, u_int fill)
 {
 	int error = 0;

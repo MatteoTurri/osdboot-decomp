@@ -1,14 +1,13 @@
 /*
- * Each buffer holds a two-sector partition header. Free buffers are listed
- * in order of last use, oldest first. A flush of all dirty headers uses
- * the journal. Formatting writes the MBR directly.
+ * The cache of the headers of the partitions. Free buffers are listed in order of last use, oldest first.
+ * A flush of all dirty headers uses the journal. Formatting writes the MBR directly.
  */
 
 #include <stdio.h>
 #include <sysclib.h>
 #include "hdd.h"
 
-static apa_cache_t *cacheBuf;       /* the head of the list, then the buffers */
+static apa_cache_t *cacheBuf;       /* the head of the free list, then the buffers */
 static u_int cacheSize;
 
 /* Reads or writes the header of clink; a header that cannot be read is recorded on the drive. */
@@ -28,7 +27,7 @@ int apaCacheTransfer(apa_cache_t *clink, int dir)
 			apaSetSectorValue(clink->device, clink->header, APA_SECTOR_SECTOR_ERROR, clink->sector);
 		}
 	}
-	clink->flags &= ~CACHE_FLAG_DIRTY;    /* NOTE: bug: even a failed write clears the dirty flag */
+	clink->flags &= ~CACHE_FLAG_DIRTY;    /* NOTE: bug: the change is lost if the write failed */
 	return err;
 }
 
@@ -55,7 +54,7 @@ void apaCacheFlushAllDirty(int device)
 			apaCacheTransfer(&cacheBuf[i], APA_IO_WRITE);
 		}
 	}
-	apaJournalReset(device);    /* NOTE: bug: discards the journal even if a header write failed */
+	apaJournalReset(device);    /* NOTE: bug: the journal, still good, is cleared even if a write failed */
 }
 
 static inline apa_cache_t *apaCacheFind(int device, u_int sector)
@@ -75,7 +74,7 @@ static inline apa_cache_t *apaCacheGet(int device, u_int sector)
 {
 	apa_cache_t *clink;
 
-	/* no free buffer */
+	/* No free buffer. */
 	if (cacheBuf->link.prev == &cacheBuf->link && cacheBuf->link.prev->next == cacheBuf->link.prev) {
 		printf("hdd: error: free buffer empty\n");
 		return NULL;

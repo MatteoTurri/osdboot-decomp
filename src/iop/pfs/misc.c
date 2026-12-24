@@ -9,7 +9,7 @@
 #include <ctype.h>
 #include "pfs.h"
 
-/* the last date read from the clock; until then, a fixed one */
+/* The last date read from the clock; until then, a fixed one. */
 static pfs_datetime_t pfsTime = { 0, 7, 6, 5, 4, 3, 2000 };
 
 int pfsGetTime(pfs_datetime_t *tm)
@@ -38,6 +38,7 @@ void *pfsAllocMem(int size)
 	return ptr;
 }
 
+/* Unused. */
 void pfsFreeMem(void *ptr)
 {
 	int state = CpuDisableIntr();
@@ -69,6 +70,7 @@ void pfsPrintBitmap(u_char *data)
 	}
 }
 
+/* The shift from unit to size, a power of two times it. */
 u_int pfsGetScale(u_int size, u_int unit)
 {
 	u_int shift = 0;

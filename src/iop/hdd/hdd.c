@@ -1,8 +1,8 @@
 /*
- * HDD: the device "hdd" of ioman, the partitions of the APA partition table of the hard
- * disks. A partition is opened by name: "hdd0:<id>,<fpwd>,<rpwd>,<size>,<fstype>".
- * Only creation needs the size and type. Reads and writes cover the main partition
- * from 4 KB to 4 MB. ioctl2() reaches the file system and the sub-partitions.
+ * HDD: the device "hdd" of ioman, the partitions of the APA partition table of the hard disks. A partition is
+ * opened by name: "hdd0:<id>,<fpwd>,<rpwd>,<size>,<fstype>". Only creation needs the size and type. read()
+ * and write() cover the main partition from 4 KB to 4 MB. ioctl2() reaches the rest of it, where the file
+ * system is, and the sub-partitions.
  */
 
 #include <kernel.h>
@@ -16,9 +16,9 @@ static char __ps2_libinfo__[16] = "PsIIhdd     2349";     /* unused, but part of
 
 ModuleInfo Module = { "hdd", HDD_VERSION };
 
-/* the end of the data of a partition that read() and write() reach, in sectors: the
-   reserved area of a main partition after its header */
-#define HDD_DATA_END        (APA_MAIN_RESERVED - APA_SUB_RESERVED)
+/* The sectors read() and write() reach: the reserved area of a main partition after its first 4 KB. */
+#define HDD_DATA_START      8           /* 4 KB, from the start of the partition */
+#define HDD_DATA_END        (APA_MAIN_RESERVED - HDD_DATA_START)    /* from HDD_DATA_START */
 
 /* devctl() */
 #define HDIOC_MAXSECTOR     0x4801  /* the largest size of a partition */
@@ -40,16 +40,16 @@ ModuleInfo Module = { "hdd", HDD_VERSION };
 #define HDIOC_SCEIDENTIFY   0x6838
 #define HDIOC_INSTSEC       0x6839  /* the same as HDIOC_FREESECTOR */
 
-/* the argument of HDIOC_SETOSDMBR and of format() */
+/* The argument of HDIOC_SETOSDMBR and of format(), in sectors. */
 typedef struct {
 	u_int start;
 	u_int size;
 } hdd_osd_mbr_t;
 
-/* the arguments of HDIOC_READSECTOR and HDIOC_WRITESECTOR, followed by the data to write */
+/* The argument of HDIOC_READSECTOR and HDIOC_WRITESECTOR, followed by the data to write. */
 typedef struct {
 	u_int lba;
-	u_int size;
+	u_int size;                     /* in sectors */
 } hdd_ata_xfer_t;
 
 hdd_device_t hddDevices[HDD_MAX_DEVICES] = {
@@ -60,10 +60,10 @@ hdd_device_t hddDevices[HDD_MAX_DEVICES] = {
 #define HDD_MAX_OPEN        32      /* the most -o allows */
 #define HDD_CACHE_MIN       3       /* headers in the cache, at least */
 
-/* the size of the emptyBlocks of a search for free space: one entry for each power of two */
+/* The emptyBlocks of a search for free space: the start of a free partition of 1 << i sectors, or 0. */
 #define EMPTY_BLOCK_SIZES   32
 
-/* parts[0].start of a list opened with dopen(), after its last partition */
+/* The parts[0].start of a list opened with dopen(), after its last partition. */
 #define DREAD_END           ((u_int)-1)
 
 static int maxOpen = 1;                 /* partitions open at once */
@@ -71,10 +71,10 @@ static hdd_file_slot_t *fileSlots;
 static int fioSema;
 static char *progname;
 
-/* Encrypts the id of a partition with the password pwd, 8 bytes, as the key into password. */
+/* Encrypts the start of the id of a partition into password, with the 8 bytes of pwd as the key. */
 static void apaEncryptPassword(const char *id, char *password, const char *pwd)
 {
-	apaDesEncrypt(*(u_long64 *)id, password, *(u_long64 *)pwd);
+	apaDesEncrypt(*(u64 *)id, password, *(u64 *)pwd);
 }
 
 /* Sets both passwords of the partition in a header to pwd. */
@@ -84,7 +84,7 @@ static inline void apaSetPasswords(apa_cache_t *clink, const char *pwd)
 	apaEncryptPassword(clink->header->id, clink->header->rpwd, pwd);
 }
 
-/* Compares a password with the one of a partition; this version of the driver takes any. */
+/* Compares a password with the one of a partition: 0 if it is right. This version of the driver takes any. */
 static int apaPassCmp(const char *password1, const char *password2)
 {
 	return 0;
@@ -113,8 +113,7 @@ static int fioPartitionSizeLookUp(char *str)
 	return -EINVAL;
 }
 
-/* Copies the next field of the name of a partition into outBuf, and moves arg past it and the
-   spaces after it. */
+/* Copies the next field of the name of a partition into outBuf, and moves arg to the one after it. */
 static int fioInputBreaker(const char **arg, char *outBuf, u_int maxout)
 {
 	u_int len;
@@ -226,7 +225,10 @@ static int fioGetInput(const char *arg, apa_params_t *params)
 	return 0;
 }
 
-/* A free slot for the partition of params, which must not be open already. */
+/*
+ * A free slot for the partition of params, which must not be open already.
+ * NOTE: bug: the drives are not compared: a partition open on one makes the same id busy on the other.
+ */
 static int getFileSlot(apa_params_t *params, hdd_file_slot_t **fileSlot)
 {
 	int i;
@@ -276,8 +278,10 @@ static apa_cache_t *apaFillHeader(int device, apa_params_t *params, u_int start,
 	return clink;
 }
 
-/* Makes the partition of params in the free partition at sector, halving it until it has the
-   size wanted. */
+/*
+ * Makes the partition of params in the free partition at sector, halving it until it has the size wanted. The
+ * other halves become free partitions.
+ */
 static apa_cache_t *apaInsertPartition(int device, apa_params_t *params, u_int sector, int *err)
 {
 	apa_cache_t *clink_this;
@@ -326,7 +330,7 @@ static apa_cache_t *apaFindPartition(int device, char *id, int *err)
 	return NULL;
 }
 
-/* Records the start of a free partition of each size, the first one found. */
+/* Records the partition of header in emptyBlocks, if it is free and the first one of its size. */
 static void apaAddEmptyBlock(apa_header_t *header, u_int *emptyBlocks)
 {
 	int i;
@@ -343,9 +347,10 @@ static void apaAddEmptyBlock(apa_header_t *header, u_int *emptyBlocks)
 	}
 }
 
-/* Makes the partition of params in the smallest free partition large enough, or else after
-   the last partition, the one at sector, with free partitions filling the gap up to a multiple
-   of its size. */
+/*
+ * Makes the partition of params in the smallest free partition large enough, or else after the last
+ * partition, the one at sector, with free partitions filling the gap up to a multiple of its size.
+ */
 static apa_cache_t *apaAddPartitionHere(int device, apa_params_t *params, u_int *emptyBlocks, u_int sector, int *err)
 {
 	apa_cache_t *clink_this;
@@ -422,13 +427,16 @@ static int apaOpen(int device, hdd_file_slot_t *fileSlot, apa_params_t *params, 
 		return rv;
 	}
 	if (clink == NULL && (flags & O_CREAT)) {
+		/*
+		 * NOTE: bug: without a size in the name a free partition is halved down to nothing, or the driver
+		 * divides by 0.
+		 */
 		if ((rv = apaCheckPartitionMax(device, params->size)) < 0) {
 			return rv;
 		}
 		if ((clink = apaAddPartitionHere(device, params, emptyBlocks, sector, &rv)) != NULL) {
-			/* clear what an old partition left at the start of the data read() reaches and
-               of the file system */
-			u_int data_sector = clink->header->start + APA_SUB_RESERVED;
+			/* Clear what an old partition left where read() starts and in the superblock. */
+			u_int data_sector = clink->header->start + HDD_DATA_START;
 			u_int fs_sector = clink->header->start + APA_MAIN_RESERVED;
 
 			clink2 = apaCacheAlloc();
@@ -489,6 +497,10 @@ static int apaRemove(int device, char *id, char *fpwd)
 			clink->header->nsub = 0;
 			clink->flags |= CACHE_FLAG_DIRTY;
 			apaCacheFlushAllDirty(device);
+			/*
+			 * NOTE: bug: after an error the sub-partitions not removed stay in the list, but belong to no
+			 * partition.
+			 */
 			while (nsub--) {
 				if ((clink2 = apaCacheGetHeader(device, clink->header->subs[nsub].start, APA_IO_READ,
 				         &rv))
@@ -599,8 +611,10 @@ static int ioctl2DeleteLastSub(hdd_file_slot_t *fileSlot)
 	return rv;
 }
 
-/* Fills stat from the header of clink; st_private[0] is the number of a sub-partition or the
-   number of sub-partitions of a main one, st_private[5] the start. */
+/*
+ * Fills stat from the header of clink. st_private[0] is the number of a sub-partition, or how many a main
+ * partition has; st_private[5] is the start.
+ */
 static void fioGetStatFiller(apa_cache_t *clink, struct stat *stat)
 {
 	stat->st_mode = clink->header->fstype;
@@ -622,8 +636,10 @@ static void fioGetStatFiller(apa_cache_t *clink, struct stat *stat)
 	stat->st_private[5] = clink->header->start;
 }
 
-/* Gives the partition "_tmp" the id and the passwords of the partition named in argp, which
-   takes the name "_tmp". */
+/*
+ * Gives the partition "_tmp" the id and the passwords of the partition named in argp, which takes the name
+ * "_tmp".
+ */
 static int devctlSwapTemp(int device, char *argp)
 {
 	int rv;
@@ -645,7 +661,8 @@ static int devctlSwapTemp(int device, char *argp)
 			memcpy(partTemp->header->id, partNew->header->id, APA_IDMAX);
 			memcpy(partTemp->header->rpwd, partNew->header->rpwd, APA_PASSMAX);
 			memcpy(partTemp->header->fpwd, partNew->header->fpwd, APA_PASSMAX);
-			memset(partNew->header->id, 0, 8);  /* NOTE: bug: clears 8 of the 32 bytes of the id */
+			/* NOTE: bug: an id over 8 characters leaves its end, and "_tmp" is not found any more. */
+			memset(partNew->header->id, 0, 8);
 			strcpy(partNew->header->id, APA_TMP_ID);
 			memset(partNew->header->rpwd, 0, APA_PASSMAX);
 			memset(partNew->header->fpwd, 0, APA_PASSMAX);
@@ -707,8 +724,10 @@ static int devctlSetOsdMBR(int device, hdd_osd_mbr_t *mbrInfo)
 	return rv;
 }
 
-/* Copies the id of the partition marked damaged into name; 1 if there is one. A mark that
-   is not the start of a partition is cleared. */
+/*
+ * Copies the id of the main partition marked as damaged into name; 1 if there is one. A mark that is not the
+ * start of one is cleared.
+ */
 static int apaGetPartErrorName(int device, char *name)
 {
 	u_int lba;
@@ -753,7 +772,7 @@ static int fioDataTransfer(iop_file_t *f, void *buf, int size, int mode)
 		return 0;
 	}
 	WaitSema(fioSema);
-	rv = apaAtaIO(f->unit, buf, fileSlot->post + fileSlot->parts[0].start + APA_SUB_RESERVED, nsectors, mode);
+	rv = apaAtaIO(f->unit, buf, fileSlot->post + fileSlot->parts[0].start + HDD_DATA_START, nsectors, mode);
 	SignalSema(fioSema);
 	if (rv == 0) {
 		fileSlot->post += nsectors;
@@ -762,6 +781,7 @@ static int fioDataTransfer(iop_file_t *f, void *buf, int size, int mode)
 	return rv;
 }
 
+/* Moves sectors of the main partition, 0, or of a sub-partition, counted from its start. */
 static int ioctl2Transfer(int device, hdd_file_slot_t *fileSlot, struct hdd_xfer *arg)
 {
 	u_int sub = arg->sub;
@@ -771,7 +791,7 @@ static int ioctl2Transfer(int device, hdd_file_slot_t *fileSlot, struct hdd_xfer
 	if (fileSlot->nsub < sub) {
 		return -ENODEV;
 	}
-	/* not the header of a sub-partition, nor the header and the reserved area of a main one */
+	/* Not the header of a sub-partition, nor the header and the reserved area of a main one. */
 	if (sub == 0 ? sector < APA_MAIN_RESERVED : sector < APA_HEADER_NSECTOR) {
 		return -ENXIO;
 	}
@@ -811,7 +831,7 @@ static int hddFormat(iop_file_t *f, const char *dev, const char *blockdev, void 
 	if (device >= HDD_MAX_DEVICES) {
 		return -ENXIO;
 	}
-	/* clear the error records, and the start of the file system of every place a partition could start */
+	/* Clear the error records, and the superblock of every place where a partition could start. */
 	clink = apaCacheAlloc();
 	memset(clink->header, 0, sizeof(apa_header_t));
 	if ((rv = apaAtaIO(device, clink->header, APA_SECTOR_SECTOR_ERROR, 1, ATA_DIR_WRITE)) != 0
@@ -872,7 +892,8 @@ static int hddOpen(iop_file_t *f, const char *name, int flags, int mode)
 		}
 	}
 	WaitSema(fioSema);
-	if ((rv = getFileSlot(&params, &fileSlot)) == 0) {  /* NOTE: bug: params is not set for dopen() */
+	/* NOTE: bug: params is not set for dopen(), which can give -EBUSY. */
+	if ((rv = getFileSlot(&params, &fileSlot)) == 0) {
 		if (!(f->mode & O_DIROPEN)) {
 			if ((rv = apaOpen(f->unit, fileSlot, &params, flags)) == 0) {
 				fileSlot->f = f;
@@ -910,8 +931,7 @@ static int hddWrite(iop_file_t *f, void *buf, int size)
 	return fioDataTransfer(f, buf, size, ATA_DIR_WRITE);
 }
 
-/* Moves the position in whole sectors, within the data the partition gives read() and
-   write(). */
+/* Moves the position, in whole sectors, within what read() and write() reach. */
 static int hddLseek(iop_file_t *f, int offset, int whence)
 {
 	int rv;
@@ -977,7 +997,8 @@ static int hddIoctl2(iop_file_t *f, int req, void *argp, u_int arglen, void *buf
 		rv = ioctl2Transfer(f->unit, fileSlot, argp);
 		break;
 	case HIOCGETSIZE:
-		rv = fileSlot->parts[*(u_int *)argp].nsector;  /* NOTE: bug: the index is not checked against nsub */
+		/* NOTE: bug: any index is taken: one outside parts gives a wrong size. */
+		rv = fileSlot->parts[*(u_int *)argp].nsector;
 		break;
 	case HIOCSETPARTERROR:
 		apaSetPartErrorSector(f->unit, fileSlot->parts[0].start);
@@ -1033,8 +1054,10 @@ static int hddGetStat(iop_file_t *f, const char *name, void *stat)
 	return rv;
 }
 
-/* The next partition of the list opened with dopen(): the main partition of a sub-partition
-   gives the name. */
+/*
+ * The next partition of the list; a sub-partition has the name of its main one. Returns the length of the name.
+ * NOTE: bug: an id of APA_IDMAX characters has no terminator, and the passwords after it go into the name.
+ */
 static int hddDread(iop_file_t *f, void *buf)
 {
 	struct dirent *dirent = buf;
@@ -1247,7 +1270,7 @@ int start(int argc, char *argv[])
 	}
 	printf("hdd: max open = %d, %d buffers\n", maxOpen, cacheSize);
 
-	/* the header of a partition fills its sectors */
+	/* The header of a partition fills its sectors. */
 	if (sizeof(apa_header_t) != APA_SECTOR_SIZE * APA_HEADER_NSECTOR) {
 		printf("hdd: error: Partition = %d\n", sizeof(apa_header_t));
 		return NO_RESIDENT_END;
@@ -1276,10 +1299,11 @@ int start(int argc, char *argv[])
 	}
 
 	size = maxOpen * sizeof(hdd_file_slot_t);
-	if ((fileSlots = apaAllocMem(size)) != NULL) { /* NOTE: bug: startup continues without file slots on failure */
+	/* NOTE: bug: without memory for the slots or the cache start() goes on, with them at address 0. */
+	if ((fileSlots = apaAllocMem(size)) != NULL) {
 		memset(fileSlots, 0, size);
 	}
-	apaCacheInit(cacheSize); /* NOTE: bug: startup ignores a failed cache allocation */
+	apaCacheInit(cacheSize);
 
 	for (i = 0; i < HDD_MAX_DEVICES; i++) {
 		if (hddDevices[i].status < HDD_STAT_LOCKED) {

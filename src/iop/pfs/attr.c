@@ -4,10 +4,13 @@
 #include "pfs.h"
 
 #define ATTR_FIELD_SIZE 256 /* one-byte length plus space for a terminator */
-#define ATTR_FIND 0
-#define ATTR_SPACE 1
-#define ATTR_REMOVE 2
 
+/* What getAentry() looks for. */
+#define ATTR_FIND 0 /* the attribute key */
+#define ATTR_SPACE 1 /* a record with room for key and value */
+#define ATTR_REMOVE 2 /* the attribute key, to remove it */
+
+/* The argument of PIOCATTRADD and the result of PIOCATTRREAD. */
 typedef struct {
 	char key[ATTR_FIELD_SIZE];
 	char value[ATTR_FIELD_SIZE];
@@ -17,12 +20,16 @@ typedef struct {
 #define ATTR_USED(a) ATTR_SIZE((a)->key_len, (a)->value_len)
 #define ATTR_VALUE(a) ((a)->data + (a)->key_len)
 
+/*
+ * Finds a record of the block, NULL if there is none. The records fill the block: a removed one is added
+ * to the one before it, or stays as an empty one if it is the first.
+ */
 static pfs_aentry_t *getAentry(pfs_cache_t *entry, const char *key, const char *value, int operation)
 {
 	pfs_aentry_t *attr = entry->u.aentry;
 	pfs_aentry_t *prev = NULL;
 	int len = strlen(key);
-	/* SYSCLIB strlen returns zero for the NULL value in lookups and removals. */
+	/* SYSCLIB strlen() returns zero for the NULL value of lookups and removals. */
 	u_int needed = ATTR_SIZE(len, strlen(value));
 	char *end = (char *)attr + BLOCK_SIZE;
 
@@ -108,6 +115,7 @@ static int ioctl2AttrLookUp(pfs_cache_t *entry, const char *key, char *value)
 	return -ENOENT;
 }
 
+/* Reads the next attribute from offset, which it moves on; returns the length of the key, 0 after the last one. */
 static int ioctl2AttrRead(pfs_cache_t *entry, pfs_ioctl2attr_t *pair, u_int *offset)
 {
 	pfs_aentry_t *attr;
@@ -120,7 +128,7 @@ static int ioctl2AttrRead(pfs_cache_t *entry, pfs_ioctl2attr_t *pair, u_int *off
 		pair->key[attr->key_len] = 0;
 		memcpy(pair->value, ATTR_VALUE(attr), attr->value_len);
 		pair->value[attr->value_len] = 0;
-		*offset += attr->length;    /* NOTE: bug: an empty record of length zero leaves the iterator stuck */
+		*offset += attr->length;    /* NOTE: bug: a damaged record, all zeros, is read forever */
 	} while (!attr->key_len && *offset < BLOCK_SIZE);
 	return attr->key_len;
 }

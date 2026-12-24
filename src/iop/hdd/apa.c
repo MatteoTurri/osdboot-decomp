@@ -3,7 +3,10 @@
 #include <stdio.h>
 #include "hdd.h"
 
-/* Frees clink and returns the header of the next partition, NULL after the last one. */
+/*
+ * Frees clink and returns the header of the next partition, NULL after the last one. If its link to the one
+ * before is wrong it is corrected on the disk.
+ */
 apa_cache_t *apaGetNextHeader(apa_cache_t *clink, int *err)
 {
 	u_int start = clink->header->start;
@@ -22,11 +25,13 @@ apa_cache_t *apaGetNextHeader(apa_cache_t *clink, int *err)
 	return NULL;
 }
 
-/* 1 GB: free sizes from here up are added, smaller ones kept as bits */
+/* 1 GB: free sizes from here up are added, smaller ones kept as bits. */
 #define APA_FREE_SUM_MIN    0x200000
 
-/* Adds a free partition of sectors to free: from 1 GB up its size is added; a smaller size is
-   set as its bit, or, if that bit is already set, the bits of all smaller sizes. */
+/*
+ * Adds a free partition of sectors to free: from 1 GB up its size is added; a smaller size is set as its
+ * bit, or, if that bit is already set, the bits of all smaller sizes.
+ */
 static void apaCalculateFree(u_int *free, u_int sectors)
 {
 	if (sectors >= APA_FREE_SUM_MIN) {
@@ -40,8 +45,10 @@ static void apaCalculateFree(u_int *free, u_int sectors)
 	}
 }
 
-/* Sums the space for new partitions on a drive: the free partitions, and the end of the
-   disk after the last one. */
+/*
+ * Estimates the space for new partitions on a drive: the free partitions, and the end of the disk after the
+ * last one.
+ */
 int apaGetFreeSectors(int device, u_int *free, hdd_device_t *deviceinfo)
 {
 	apa_cache_t *clink;
